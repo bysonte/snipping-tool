@@ -24,6 +24,7 @@ pub enum ClipboardMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTool {
+    Select,
     #[default]
     Arrow,
     Text,

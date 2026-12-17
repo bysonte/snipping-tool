@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use snip_core::commands::{CommandStack, EditCommand, MAX_UNDO_STEPS};
 use snip_core::document::{
-    Annotation, AnnotationId, CaptureId, ColorRgba8, Document, PointF, RedactionRegion,
-    RedactionStyle, RgbaBuffer,
+    Annotation, AnnotationId, CaptureId, ColorRgba8, Document, PointF, RectF, RedactionRegion,
+    RedactionStyle, ResizeHandle, RgbaBuffer, ShapeKind, TextBgStyle,
 };
 use snip_core::geometry::{
     plan_stitch, DpiScale, LogicalPoint, LogicalRect, MonitorDescriptor, MonitorId, PhysicalRect,
@@ -292,4 +292,163 @@ fn filename_collisions_and_cli_path_formatting() {
         format_cli_path(unc, PathProfile::Wsl),
         Err(CoreError::InvalidPath(_))
     ));
+}
+
+#[test]
+fn annotation_hit_test_translate_and_resize_handles() {
+    let base = Arc::new(RgbaBuffer::new_checked(400, 300, vec![0; 400 * 300 * 4]).unwrap());
+    let mut doc = Document::new(CaptureId::new_v7(), base);
+
+    let arrow_id = AnnotationId::new_v7();
+    let rect_id = AnnotationId::new_v7();
+    let ellipse_id = AnnotationId::new_v7();
+    let line_id = AnnotationId::new_v7();
+    let free_id = AnnotationId::new_v7();
+    let badge_id = AnnotationId::new_v7();
+    let text_id = AnnotationId::new_v7();
+
+    doc.annotations = vec![
+        Annotation::Arrow {
+            id: arrow_id,
+            start: PointF { x: 20.0, y: 20.0 },
+            end: PointF { x: 120.0, y: 20.0 },
+            stroke_px: 4.0,
+            color: ColorRgba8::new(255, 0, 0, 255),
+        },
+        Annotation::Shape {
+            id: rect_id,
+            kind: ShapeKind::Rect,
+            bounds: RectF {
+                left: 50.0,
+                top: 50.0,
+                right: 150.0,
+                bottom: 130.0,
+            },
+            stroke_px: 4.0,
+            fill: None,
+            color: ColorRgba8::new(0, 255, 0, 255),
+        },
+        Annotation::Shape {
+            id: ellipse_id,
+            kind: ShapeKind::Ellipse,
+            bounds: RectF {
+                left: 180.0,
+                top: 60.0,
+                right: 260.0,
+                bottom: 120.0,
+            },
+            stroke_px: 4.0,
+            fill: None,
+            color: ColorRgba8::new(0, 0, 255, 255),
+        },
+        Annotation::Shape {
+            id: line_id,
+            kind: ShapeKind::Line,
+            bounds: RectF {
+                left: 10.0,
+                top: 200.0,
+                right: 90.0,
+                bottom: 240.0,
+            },
+            stroke_px: 4.0,
+            fill: None,
+            color: ColorRgba8::new(255, 255, 0, 255),
+        },
+        Annotation::Freehand {
+            id: free_id,
+            points: vec![
+                PointF { x: 280.0, y: 180.0 },
+                PointF { x: 320.0, y: 200.0 },
+                PointF { x: 340.0, y: 240.0 },
+            ],
+            stroke_px: 4.0,
+            color: ColorRgba8::new(255, 255, 255, 255),
+        },
+        Annotation::StepBadge {
+            id: badge_id,
+            center: PointF { x: 100.0, y: 90.0 },
+            radius_px: 14.0,
+            color: ColorRgba8::new(56, 189, 248, 255),
+        },
+        Annotation::Text {
+            id: text_id,
+            rect: RectF {
+                left: 200.0,
+                top: 200.0,
+                right: 300.0,
+                bottom: 240.0,
+            },
+            content: "Hello".into(),
+            font_size_px: 18.0,
+            color: ColorRgba8::new(255, 255, 255, 255),
+            bg: TextBgStyle::Pill(ColorRgba8::new(15, 23, 42, 220)),
+        },
+    ];
+
+    // Hit tests: topmost z-order wins when badge sits inside hollow rect
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 70.0, y: 20.0 }, 4.0),
+        Some(arrow_id)
+    );
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 50.0, y: 90.0 }, 4.0),
+        Some(rect_id)
+    );
+    // Hollow center of rect misses rect, hits badge at (100, 90)
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 100.0, y: 90.0 }, 4.0),
+        Some(badge_id)
+    );
+    // Hollow center of rect outside badge misses everything
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 70.0, y: 90.0 }, 2.0),
+        None
+    );
+    // Ellipse boundary hits, center misses
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 220.0, y: 60.0 }, 4.0),
+        Some(ellipse_id)
+    );
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 220.0, y: 90.0 }, 2.0),
+        None
+    );
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 50.0, y: 220.0 }, 4.0),
+        Some(line_id)
+    );
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 300.0, y: 190.0 }, 4.0),
+        Some(free_id)
+    );
+    assert_eq!(
+        doc.hit_test_annotation(PointF { x: 250.0, y: 220.0 }, 4.0),
+        Some(text_id)
+    );
+
+    // Translate + resize handles
+    let moved_arrow = doc.annotations[0].translated(10.0, 15.0);
+    assert_eq!(moved_arrow.handles().len(), 2);
+    let resized_arrow =
+        moved_arrow.resized_with_handle(ResizeHandle::End, PointF { x: 180.0, y: 50.0 });
+    if let Annotation::Arrow { start, end, .. } = resized_arrow {
+        assert_eq!(start, PointF { x: 30.0, y: 35.0 });
+        assert_eq!(end, PointF { x: 180.0, y: 50.0 });
+    } else {
+        panic!("expected Arrow");
+    }
+
+    let resized_free = doc.annotations[4]
+        .resized_with_handle(ResizeHandle::BottomRight, PointF { x: 400.0, y: 300.0 });
+    let bb = resized_free.bounding_box();
+    assert!((bb.right - 400.0).abs() < 0.01);
+    assert!((bb.bottom - 300.0).abs() < 0.01);
+
+    let resized_badge =
+        doc.annotations[5].resized_with_handle(ResizeHandle::Radius, PointF { x: 124.0, y: 90.0 });
+    if let Annotation::StepBadge { radius_px, .. } = resized_badge {
+        assert!((radius_px - 24.0).abs() < 0.01);
+    } else {
+        panic!("expected StepBadge");
+    }
 }

@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use snip_core::commands::{CommandStack, EditCommand};
 use snip_core::document::{
-    Annotation, AnnotationId, ColorRgba8, Document, PointF, RectF, RedactionRegion, ShapeKind,
-    TextBgStyle,
+    Annotation, AnnotationId, ColorRgba8, Document, PointF, RectF, RedactionRegion, ResizeHandle,
+    ShapeKind, TextBgStyle,
 };
 use snip_core::geometry::PhysicalRect;
 use snip_core::ports::CoreError;
@@ -21,9 +21,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -39,23 +39,26 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
-    InvalidateRect, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, FF_SWISS, HBRUSH, HFONT,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    InvalidateRect, ScreenToClient, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY,
+    FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETMARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, SystemParametersInfoW, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN,
+    ShowWindow, SystemParametersInfoW, CS_DBLCLKS, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWL_USERDATA, IDC_ARROW, SPI_GETWORKAREA, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
     WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -71,6 +74,9 @@ const TOOLBAR_HEIGHT_DIP: f32 = 54.0;
 const STATUSBAR_HEIGHT_DIP: f32 = 26.0;
 const CANVAS_PAD_DIP: f32 = 16.0;
 const EDIT_CTRL_ID: isize = 2001;
+const MIN_MANUAL_ZOOM: f32 = 0.15;
+const MAX_MANUAL_ZOOM: f32 = 8.0;
+const HANDLE_HALF_DIP: f32 = 4.5;
 
 const PALETTE: [ColorRgba8; 5] = [
     ColorRgba8::new(239, 68, 68, 255),   // Red
@@ -96,6 +102,7 @@ enum ToolbarItem {
     Stroke(u8),
     Undo,
     Redo,
+    ClearCrop,
     CopyImage,
     CopyPath,
     ConfirmPrivate,
@@ -105,6 +112,7 @@ struct EditorActiveEdit {
     host_hwnd: HWND,
     edit_hwnd: HWND,
     hfont: HFONT,
+    font_height_px: i32,
     doc_point: PointF,
     doc_box_w: f32,
     doc_box_h: f32,
@@ -132,6 +140,20 @@ enum DragDraft {
         tool: ActiveTool,
         points: Vec<PointF>,
     },
+    MoveAnnotation {
+        before: Annotation,
+        origin_doc: PointF,
+        current: Annotation,
+    },
+    ResizeAnnotation {
+        before: Annotation,
+        handle: ResizeHandle,
+        current: Annotation,
+    },
+    Pan {
+        start_dip: (f32, f32),
+        start_pan: (f32, f32),
+    },
 }
 
 struct EditorSlot {
@@ -147,8 +169,12 @@ struct EditorSlot {
     private_deferred: bool,
     redaction_preset: RedactionPreset,
     active_tool: ActiveTool,
+    selected_id: Option<AnnotationId>,
     color_idx: usize,
     stroke_px: f32,
+    zoom_override: Option<f32>,
+    pan_dip: (f32, f32),
+    space_down: bool,
     cached_base_bmp: Option<ID2D1Bitmap1>,
     base_bmp_dirty: bool,
     drag: Option<DragDraft>,
@@ -160,57 +186,121 @@ struct EditorSlot {
 }
 
 impl EditorSlot {
-    fn canvas_transform(&self) -> (f32, f32, f32) {
+    fn window_dip_size(&self) -> (f32, f32) {
         let scale = self.dpi.max(96) as f32 / 96.0;
         let win_w = (self.width_px as f32 / scale).max(200.0);
         let win_h = (self.height_px as f32 / scale).max(200.0);
+        (win_w, win_h)
+    }
+
+    fn fit_zoom(&self) -> f32 {
+        let (win_w, win_h) = self.window_dip_size();
         let avail_w = (win_w - CANVAS_PAD_DIP * 2.0).max(40.0);
         let avail_h =
             (win_h - TOOLBAR_HEIGHT_DIP - STATUSBAR_HEIGHT_DIP - CANVAS_PAD_DIP * 2.0).max(40.0);
         let doc_w = self.doc.base_image.width.max(1) as f32;
         let doc_h = self.doc.base_image.height.max(1) as f32;
-        let zoom = (avail_w / doc_w).min(avail_h / doc_h).clamp(0.1, 4.0);
+        (avail_w / doc_w).min(avail_h / doc_h).clamp(0.1, 4.0)
+    }
+
+    fn canvas_transform(&self) -> (f32, f32, f32) {
+        let (win_w, win_h) = self.window_dip_size();
+        let avail_h =
+            (win_h - TOOLBAR_HEIGHT_DIP - STATUSBAR_HEIGHT_DIP - CANVAS_PAD_DIP * 2.0).max(40.0);
+        let doc_w = self.doc.base_image.width.max(1) as f32;
+        let doc_h = self.doc.base_image.height.max(1) as f32;
+        let zoom = self.zoom_override.unwrap_or_else(|| self.fit_zoom());
         let drawn_w = doc_w * zoom;
         let drawn_h = doc_h * zoom;
-        let ox = ((win_w - drawn_w) * 0.5).max(CANVAS_PAD_DIP);
-        let oy = TOOLBAR_HEIGHT_DIP + ((avail_h - drawn_h) * 0.5 + CANVAS_PAD_DIP);
-        (ox, oy, zoom)
+        let mut base_ox = (win_w - drawn_w) * 0.5;
+        if self.zoom_override.is_none() {
+            base_ox = base_ox.max(CANVAS_PAD_DIP);
+        }
+        let base_oy = TOOLBAR_HEIGHT_DIP + ((avail_h - drawn_h) * 0.5 + CANVAS_PAD_DIP);
+        (base_ox + self.pan_dip.0, base_oy + self.pan_dip.1, zoom)
+    }
+
+    fn doc_to_dip(&self, pt: PointF) -> (f32, f32) {
+        let (ox, oy, zoom) = self.canvas_transform();
+        (ox + pt.x * zoom, oy + pt.y * zoom)
+    }
+
+    fn dip_to_doc_unclamped(&self, x_dip: f32, y_dip: f32) -> PointF {
+        let (ox, oy, zoom) = self.canvas_transform();
+        PointF {
+            x: (x_dip - ox) / zoom,
+            y: (y_dip - oy) / zoom,
+        }
     }
 
     fn dip_to_doc(&self, x_dip: f32, y_dip: f32) -> Option<PointF> {
-        if y_dip < TOOLBAR_HEIGHT_DIP {
+        let (_, win_h) = self.window_dip_size();
+        if y_dip < TOOLBAR_HEIGHT_DIP || y_dip > (win_h - STATUSBAR_HEIGHT_DIP) {
             return None;
         }
-        let (ox, oy, zoom) = self.canvas_transform();
+        let raw = self.dip_to_doc_unclamped(x_dip, y_dip);
         let doc_w = self.doc.base_image.width as f32;
         let doc_h = self.doc.base_image.height as f32;
-        let dx = ((x_dip - ox) / zoom).clamp(0.0, doc_w);
-        let dy = ((y_dip - oy) / zoom).clamp(0.0, doc_h);
-        Some(PointF { x: dx, y: dy })
+        Some(PointF {
+            x: raw.x.clamp(0.0, doc_w),
+            y: raw.y.clamp(0.0, doc_h),
+        })
+    }
+
+    fn zoom_around_dip(&mut self, anchor_x_dip: f32, anchor_y_dip: f32, factor: f32) {
+        let (old_ox, old_oy, old_zoom) = self.canvas_transform();
+        let new_zoom = (old_zoom * factor).clamp(MIN_MANUAL_ZOOM, MAX_MANUAL_ZOOM);
+        if (new_zoom - old_zoom).abs() < 0.0001 {
+            return;
+        }
+        let doc_x = (anchor_x_dip - old_ox) / old_zoom;
+        let doc_y = (anchor_y_dip - old_oy) / old_zoom;
+        self.zoom_override = Some(new_zoom);
+        let (cur_ox, cur_oy, _) = self.canvas_transform();
+        let desired_ox = anchor_x_dip - doc_x * new_zoom;
+        let desired_oy = anchor_y_dip - doc_y * new_zoom;
+        self.pan_dip.0 += desired_ox - cur_ox;
+        self.pan_dip.1 += desired_oy - cur_oy;
+    }
+
+    fn reset_zoom(&mut self) {
+        self.zoom_override = None;
+        self.pan_dip = (0.0, 0.0);
+    }
+
+    fn reconcile_selection(&mut self) {
+        if let Some(sel_id) = self.selected_id {
+            if !self.doc.annotations.iter().any(|a| a.id() == sel_id) {
+                self.selected_id = None;
+            }
+        }
     }
 
     fn toolbar_buttons(&self) -> Vec<(ToolbarItem, &'static str, D2D_RECT_F)> {
         let mut items = Vec::new();
         let tools = [
-            (ActiveTool::Text, "T Texto"),
+            (ActiveTool::Select, "V Sel"),
+            (ActiveTool::Text, "T Text"),
             (ActiveTool::Arrow, "A Flecha"),
             (ActiveTool::Rect, "R Rect"),
-            (ActiveTool::Ellipse, "O Elipse"),
-            (ActiveTool::Line, "L Línea"),
+            (ActiveTool::Ellipse, "O Elip"),
+            (ActiveTool::Line, "L Lín"),
             (ActiveTool::Freehand, "P Lápiz"),
-            (ActiveTool::Highlighter, "H Resalt"),
+            (ActiveTool::Highlighter, "H Res"),
             (ActiveTool::StepBadge, "N Pasos"),
-            (ActiveTool::Redaction, "B Censura"),
+            (ActiveTool::Redaction, "B Cens"),
             (ActiveTool::Crop, "C Crop"),
         ];
 
-        let mut x = 10.0f32;
+        let mut x = 8.0f32;
         let top = 10.0f32;
         let h = 32.0f32;
         for (tool, label) in tools {
             let w = match tool {
-                ActiveTool::Redaction | ActiveTool::Highlighter => 72.0,
-                _ => 62.0,
+                ActiveTool::Select => 46.0,
+                ActiveTool::Arrow | ActiveTool::StepBadge => 58.0,
+                ActiveTool::Freehand | ActiveTool::Redaction => 54.0,
+                _ => 50.0,
             };
             items.push((
                 ToolbarItem::Tool(tool),
@@ -222,27 +312,27 @@ impl EditorSlot {
                     bottom: top + h,
                 },
             ));
-            x += w + 4.0;
+            x += w + 3.0;
         }
 
         // Color swatches
-        x += 6.0;
+        x += 4.0;
         for (idx, _) in PALETTE.iter().enumerate() {
             items.push((
                 ToolbarItem::Color(idx),
                 "",
                 D2D_RECT_F {
                     left: x,
-                    top: top + 6.0,
-                    right: x + 20.0,
-                    bottom: top + 26.0,
+                    top: top + 7.0,
+                    right: x + 18.0,
+                    bottom: top + 25.0,
                 },
             ));
-            x += 23.0;
+            x += 21.0;
         }
 
         // Stroke selector
-        x += 4.0;
+        x += 3.0;
         for (idx, label) in [(3u8, "3px"), (5u8, "5px"), (8u8, "8px")] {
             items.push((
                 ToolbarItem::Stroke(idx),
@@ -250,15 +340,15 @@ impl EditorSlot {
                 D2D_RECT_F {
                     left: x,
                     top,
-                    right: x + 36.0,
+                    right: x + 33.0,
                     bottom: top + h,
                 },
             ));
-            x += 39.0;
+            x += 35.0;
         }
 
         // Actions
-        x += 8.0;
+        x += 4.0;
         let mut add_btn = |item: ToolbarItem, label: &'static str, w: f32| {
             items.push((
                 item,
@@ -270,14 +360,17 @@ impl EditorSlot {
                     bottom: top + h,
                 },
             ));
-            x += w + 4.0;
+            x += w + 3.0;
         };
-        add_btn(ToolbarItem::Undo, "↶", 30.0);
-        add_btn(ToolbarItem::Redo, "↷", 30.0);
-        add_btn(ToolbarItem::CopyImage, "Copiar", 56.0);
-        add_btn(ToolbarItem::CopyPath, "Ruta", 44.0);
+        add_btn(ToolbarItem::Undo, "↶", 26.0);
+        add_btn(ToolbarItem::Redo, "↷", 26.0);
+        if self.doc.crop_rect.is_some() {
+            add_btn(ToolbarItem::ClearCrop, "✕ Crop", 54.0);
+        }
+        add_btn(ToolbarItem::CopyImage, "Copiar", 50.0);
+        add_btn(ToolbarItem::CopyPath, "Ruta", 40.0);
         if self.private_deferred || self.doc.has_pending_redactions() {
-            add_btn(ToolbarItem::ConfirmPrivate, "Confirmar", 78.0);
+            add_btn(ToolbarItem::ConfirmPrivate, "Confirmar", 70.0);
         }
 
         items
@@ -386,6 +479,15 @@ impl EditorSlot {
                         });
                     }
                 }
+                DragDraft::MoveAnnotation { current, .. }
+                | DragDraft::ResizeAnnotation { current, .. } => {
+                    if let Some(slot_ann) =
+                        doc.annotations.iter_mut().find(|a| a.id() == current.id())
+                    {
+                        *slot_ann = current.clone();
+                    }
+                }
+                DragDraft::Pan { .. } => {}
             }
         }
         doc
@@ -484,6 +586,14 @@ impl EditorSlot {
         };
         let identity = Matrix3x2::identity();
 
+        let status_top = win_h - STATUSBAR_HEIGHT_DIP;
+        let canvas_clip = D2D_RECT_F {
+            left: 0.0,
+            top: TOOLBAR_HEIGHT_DIP,
+            right: win_w,
+            bottom: status_top.max(TOOLBAR_HEIGHT_DIP + 1.0),
+        };
+
         unsafe {
             self.d2d_context.SetTarget(&target_bmp);
             self.d2d_context.SetDpi(self.dpi as f32, self.dpi as f32);
@@ -497,7 +607,9 @@ impl EditorSlot {
                 },
             ));
 
-            // Canvas document in fitted zoom
+            // Canvas document in fitted/manual zoom & pan, clipped between toolbar & status bar
+            self.d2d_context
+                .PushAxisAlignedClip(&canvas_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.d2d_context.SetTransform(&doc_transform);
             let render_res = render_document(
                 &self.d2d_context,
@@ -507,6 +619,20 @@ impl EditorSlot {
                 RenderMode::Interactive,
             );
             self.d2d_context.SetTransform(&identity);
+            if render_res.is_ok() {
+                if let Some(sel_id) = self.selected_id {
+                    if let Some(ann) = preview_doc.annotations.iter().find(|a| a.id() == sel_id) {
+                        draw_selection_overlay(
+                            &self.d2d_context,
+                            self,
+                            ann,
+                            &accent_brush,
+                            &text_brush,
+                        );
+                    }
+                }
+            }
+            self.d2d_context.PopAxisAlignedClip();
             render_res?;
 
             // Top Toolbar
@@ -622,7 +748,12 @@ impl EditorSlot {
             }
 
             // Bottom status strip
-            let status_top = win_h - STATUSBAR_HEIGHT_DIP;
+            let zoom_pct = (zoom * 100.0).round() as u32;
+            let zoom_label = if self.zoom_override.is_some() {
+                format!("{zoom_pct}%")
+            } else {
+                format!("Fit {zoom_pct}%")
+            };
             self.d2d_context.FillRectangle(
                 &D2D_RECT_F {
                     left: 0.0,
@@ -634,17 +765,17 @@ impl EditorSlot {
             );
             let banner = if self.private_deferred {
                 format!(
-                    "MODO PRIVADO (sin copiar todavía): editá/censurá y pulsá Confirmar (Enter) o Ctrl+C | Esc: descartar | {}",
+                    "MODO PRIVADO (sin copiar todavía): editá/censurá y pulsá Confirmar (Enter) o Ctrl+C | Zoom {zoom_label} | {}",
                     self.status_hint
                 )
             } else if self.doc.has_pending_redactions() {
                 format!(
-                    "Censuras pendientes: auto-copia pausada hasta confirmar (Enter o Ctrl+C) | {}",
+                    "Censuras pendientes: auto-copia pausada hasta confirmar (Enter o Ctrl+C) | Zoom {zoom_label} | {}",
                     self.status_hint
                 )
             } else {
                 format!(
-                    "T texto · A flecha · R/O/L formas · P lápiz · H resaltar · N pasos · B censura · C recorte · Ctrl+Z/Y | {}",
+                    "V sel/mover · Del borrar · Ctrl+rueda zoom ({zoom_label}) · Espacio+drag pan · Ctrl+0 ajustar | {}",
                     self.status_hint
                 )
             };
@@ -733,7 +864,7 @@ impl EditorWindow {
         let max_h_dip = ((work.bottom - work.top) as f32 / scale - 48.0).max(560.0);
 
         let desired_w_dip =
-            (session.document.base_image.width as f32 + 64.0).clamp(940.0, max_w_dip);
+            (session.document.base_image.width as f32 + 64.0).clamp(1120.0, max_w_dip);
         let desired_h_dip = (session.document.base_image.height as f32
             + TOOLBAR_HEIGHT_DIP
             + STATUSBAR_HEIGHT_DIP
@@ -837,8 +968,12 @@ impl EditorWindow {
             private_deferred: session.private_deferred,
             redaction_preset,
             active_tool: initial_tool,
+            selected_id: None,
             color_idx: 0,
             stroke_px: 4.0,
+            zoom_override: None,
+            pan_dip: (0.0, 0.0),
+            space_down: false,
             cached_base_bmp: None,
             base_bmp_dirty: true,
             drag: None,
@@ -1268,6 +1403,7 @@ fn spawn_editor_text(
         host_hwnd,
         edit_hwnd,
         hfont,
+        font_height_px: font_height,
         doc_point: anchor,
         doc_box_w,
         doc_box_h,
@@ -1295,6 +1431,7 @@ fn register_editor_class() {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(editor_wnd_proc),
             hInstance: hinstance,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -1414,8 +1551,14 @@ unsafe extern "system" fn editor_wnd_proc(
                         DXGI_FORMAT_B8G8R8A8_UNORM,
                         DXGI_SWAP_CHAIN_FLAG(0),
                     );
+                    sync_active_edit_geometry(&mut s);
                     let _ = s.render();
                 }
+                Some(LRESULT(0))
+            }
+            WM_MOVE => {
+                let mut s = slot_rc.borrow_mut();
+                sync_active_edit_geometry(&mut s);
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
@@ -1431,13 +1574,95 @@ unsafe extern "system" fn editor_wnd_proc(
                     };
                     if !is_own_edit {
                         commit_active_edit_slot(&slot_rc, true, false);
-                        slot_rc
-                            .borrow_mut()
-                            .pending_events
-                            .push(EditorEvent::WindowDeactivated);
+                        let mut s = slot_rc.borrow_mut();
+                        s.space_down = false;
+                        s.pending_events.push(EditorEvent::WindowDeactivated);
                     }
                 }
                 Some(LRESULT(0))
+            }
+            WM_MBUTTONDOWN => {
+                let has_edit = slot_rc.borrow().active_edit.is_some();
+                if has_edit {
+                    commit_active_edit_slot(&slot_rc, true, true);
+                }
+                let x_px = (lparam.0 & 0xffff) as i16 as f32;
+                let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+                let mut s = slot_rc.borrow_mut();
+                let scale = s.dpi.max(96) as f32 / 96.0;
+                let x_dip = x_px / scale;
+                let y_dip = y_px / scale;
+                s.drag = Some(DragDraft::Pan {
+                    start_dip: (x_dip, y_dip),
+                    start_pan: s.pan_dip,
+                });
+                let _ = SetCapture(hwnd);
+                let _ = SetFocus(hwnd);
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONUP => {
+                let mut s = slot_rc.borrow_mut();
+                if matches!(s.drag, Some(DragDraft::Pan { .. })) {
+                    s.drag = None;
+                    let _ = ReleaseCapture();
+                    let _ = s.render();
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
+            }
+            WM_MOUSEWHEEL => {
+                let delta_raw = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+                let mut pt_client = POINT {
+                    x: (lparam.0 & 0xffff) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt_client);
+                let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                let shift_down = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                let mut s = slot_rc.borrow_mut();
+                let scale = s.dpi.max(96) as f32 / 96.0;
+                let x_dip = pt_client.x as f32 / scale;
+                let y_dip = pt_client.y as f32 / scale;
+                if ctrl_down {
+                    let factor = if delta_raw > 0.0 {
+                        1.15_f32.powf(delta_raw)
+                    } else {
+                        (1.0 / 1.15_f32).powf(-delta_raw)
+                    };
+                    s.zoom_around_dip(x_dip, y_dip, factor);
+                } else if shift_down {
+                    s.pan_dip.0 += delta_raw * 48.0;
+                } else {
+                    s.pan_dip.1 += delta_raw * 48.0;
+                }
+                sync_active_edit_geometry(&mut s);
+                let _ = s.render();
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDBLCLK => {
+                let x_px = (lparam.0 & 0xffff) as i16 as f32;
+                let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+                let (x_dip, y_dip) = {
+                    let s = slot_rc.borrow();
+                    let scale = s.dpi.max(96) as f32 / 96.0;
+                    (x_px / scale, y_px / scale)
+                };
+                let text_hit = {
+                    let s = slot_rc.borrow();
+                    if s.active_tool == ActiveTool::Select {
+                        s.dip_to_doc(x_dip, y_dip)
+                            .and_then(|pt| find_text_annotation_at(&s.doc, pt).map(|ann| (pt, ann)))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((pt, ann)) = text_hit {
+                    let _ = spawn_editor_text(&slot_rc, pt, Some(ann));
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
             }
             WM_LBUTTONDOWN => {
                 // Clicking inside canvas commits any open EDIT text first
@@ -1458,18 +1683,61 @@ unsafe extern "system" fn editor_wnd_proc(
                 if let Some(item) = toolbar_hit {
                     handle_toolbar_click(&slot_rc, item);
                     Some(LRESULT(0))
+                } else if slot_rc.borrow().space_down {
+                    let mut s = slot_rc.borrow_mut();
+                    let start_pan = s.pan_dip;
+                    s.drag = Some(DragDraft::Pan {
+                        start_dip: (x_dip, y_dip),
+                        start_pan,
+                    });
+                    let _ = SetCapture(hwnd);
+                    let _ = SetFocus(hwnd);
+                    Some(LRESULT(0))
                 } else {
-                    let (tool, doc_pt, color, stroke) = {
+                    let (tool, doc_pt, color, stroke, zoom) = {
                         let s = slot_rc.borrow();
+                        let (_, _, zoom) = s.canvas_transform();
                         (
                             s.active_tool,
                             s.dip_to_doc(x_dip, y_dip),
                             PALETTE[s.color_idx],
                             s.stroke_px,
+                            zoom,
                         )
                     };
                     if let Some(pt) = doc_pt {
                         match tool {
+                            ActiveTool::Select => {
+                                let mut s = slot_rc.borrow_mut();
+                                if let Some((before, handle)) =
+                                    hit_test_selection_handle(&s, x_dip, y_dip)
+                                {
+                                    s.drag = Some(DragDraft::ResizeAnnotation {
+                                        current: before.clone(),
+                                        before,
+                                        handle,
+                                    });
+                                    let _ = SetCapture(hwnd);
+                                } else if let Some(hit_id) =
+                                    s.doc.hit_test_annotation(pt, 6.0 / zoom.max(0.1))
+                                {
+                                    s.selected_id = Some(hit_id);
+                                    if let Some(ann) =
+                                        s.doc.annotations.iter().find(|a| a.id() == hit_id).cloned()
+                                    {
+                                        s.drag = Some(DragDraft::MoveAnnotation {
+                                            current: ann.clone(),
+                                            before: ann,
+                                            origin_doc: pt,
+                                        });
+                                        let _ = SetCapture(hwnd);
+                                    }
+                                    let _ = s.render();
+                                } else {
+                                    s.selected_id = None;
+                                    let _ = s.render();
+                                }
+                            }
                             ActiveTool::Text => {
                                 let existing = find_text_annotation_at(&slot_rc.borrow().doc, pt);
                                 let _ = spawn_editor_text(&slot_rc, pt, existing);
@@ -1516,27 +1784,60 @@ unsafe extern "system" fn editor_wnd_proc(
                     (x_px / scale, y_px / scale, s.drag.is_some())
                 };
                 if is_dragging {
-                    let doc_pt = slot_rc.borrow().dip_to_doc(x_dip, y_dip);
-                    if let Some(pt) = doc_pt {
-                        let mut s = slot_rc.borrow_mut();
-                        if let Some(ref mut draft) = s.drag {
-                            match draft {
-                                DragDraft::TwoPoint { end, .. } => *end = pt,
-                                DragDraft::Poly { points, .. } => {
-                                    if let Some(last) = points.last() {
-                                        let dist2 =
-                                            (pt.x - last.x).powi(2) + (pt.y - last.y).powi(2);
-                                        if dist2 >= 4.0 {
-                                            points.push(pt);
-                                        }
-                                    } else {
-                                        points.push(pt);
+                    let mut s = slot_rc.borrow_mut();
+                    let pt_unclamped = s.dip_to_doc_unclamped(x_dip, y_dip);
+                    let pt_clamped = PointF {
+                        x: pt_unclamped.x.clamp(0.0, s.doc.base_image.width as f32),
+                        y: pt_unclamped.y.clamp(0.0, s.doc.base_image.height as f32),
+                    };
+                    let mut updated_pan = false;
+                    if let Some(ref mut draft) = s.drag {
+                        match draft {
+                            DragDraft::TwoPoint { end, .. } => *end = pt_clamped,
+                            DragDraft::Poly { points, .. } => {
+                                if let Some(last) = points.last() {
+                                    let dist2 = (pt_clamped.x - last.x).powi(2)
+                                        + (pt_clamped.y - last.y).powi(2);
+                                    if dist2 >= 4.0 {
+                                        points.push(pt_clamped);
                                     }
+                                } else {
+                                    points.push(pt_clamped);
                                 }
                             }
+                            DragDraft::MoveAnnotation {
+                                before,
+                                origin_doc,
+                                current,
+                            } => {
+                                let dx = pt_unclamped.x - origin_doc.x;
+                                let dy = pt_unclamped.y - origin_doc.y;
+                                *current = before.translated(dx, dy);
+                            }
+                            DragDraft::ResizeAnnotation {
+                                before,
+                                handle,
+                                current,
+                            } => {
+                                *current = before.resized_with_handle(*handle, pt_unclamped);
+                            }
+                            DragDraft::Pan {
+                                start_dip,
+                                start_pan,
+                            } => {
+                                let next_pan = (
+                                    start_pan.0 + (x_dip - start_dip.0),
+                                    start_pan.1 + (y_dip - start_dip.1),
+                                );
+                                s.pan_dip = next_pan;
+                                updated_pan = true;
+                            }
                         }
-                        let _ = s.render();
                     }
+                    if updated_pan {
+                        sync_active_edit_geometry(&mut s);
+                    }
+                    let _ = s.render();
                 } else {
                     let hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
                     let mut s = slot_rc.borrow_mut();
@@ -1558,6 +1859,12 @@ unsafe extern "system" fn editor_wnd_proc(
                 } else {
                     None
                 }
+            }
+            WM_KEYUP => {
+                if (wparam.0 as u16) == VK_SPACE.0 {
+                    slot_rc.borrow_mut().space_down = false;
+                }
+                None
             }
             WM_KEYDOWN => {
                 let has_edit = slot_rc.borrow().active_edit.is_some();
@@ -1590,14 +1897,43 @@ unsafe extern "system" fn editor_wnd_proc(
 fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
     let mut s = slot_rc.borrow_mut();
     match item {
-        ToolbarItem::Tool(t) => s.active_tool = t,
-        ToolbarItem::Color(idx) => s.color_idx = idx.min(PALETTE.len() - 1),
-        ToolbarItem::Stroke(px) => s.stroke_px = f32::from(px),
+        ToolbarItem::Tool(t) => {
+            s.active_tool = t;
+            if t != ActiveTool::Select {
+                s.selected_id = None;
+            }
+        }
+        ToolbarItem::Color(idx) => {
+            let idx = idx.min(PALETTE.len() - 1);
+            s.color_idx = idx;
+            let color = PALETTE[idx];
+            if let Some(sel_id) = s.selected_id {
+                if let Some(before) = s.doc.annotations.iter().find(|a| a.id() == sel_id).cloned() {
+                    let after = before.with_color(color);
+                    if after != before {
+                        s.apply_command(EditCommand::ReplaceAnnotation { before, after });
+                    }
+                }
+            }
+        }
+        ToolbarItem::Stroke(px) => {
+            s.stroke_px = f32::from(px);
+            let stroke = s.stroke_px;
+            if let Some(sel_id) = s.selected_id {
+                if let Some(before) = s.doc.annotations.iter().find(|a| a.id() == sel_id).cloned() {
+                    let after = before.with_stroke_px(stroke);
+                    if after != before {
+                        s.apply_command(EditCommand::ReplaceAnnotation { before, after });
+                    }
+                }
+            }
+        }
         ToolbarItem::Undo => {
             let mut doc_clone = s.doc.clone();
             if s.commands.undo(&mut doc_clone) {
                 s.doc = doc_clone;
                 s.base_bmp_dirty = true;
+                s.reconcile_selection();
             }
         }
         ToolbarItem::Redo => {
@@ -1605,6 +1941,12 @@ fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
             if s.commands.redo(&mut doc_clone) {
                 s.doc = doc_clone;
                 s.base_bmp_dirty = true;
+                s.reconcile_selection();
+            }
+        }
+        ToolbarItem::ClearCrop => {
+            if s.doc.crop_rect.is_some() {
+                s.apply_command(EditCommand::SetCrop(None));
             }
         }
         ToolbarItem::CopyImage => s.pending_events.push(EditorEvent::CopyImage),
@@ -1620,6 +1962,20 @@ fn commit_drag_draft(s: &mut EditorSlot, draft: DragDraft) {
     let preset = s.redaction_preset;
 
     match draft {
+        DragDraft::MoveAnnotation {
+            before, current, ..
+        }
+        | DragDraft::ResizeAnnotation {
+            before, current, ..
+        } => {
+            if current != before {
+                s.apply_command(EditCommand::ReplaceAnnotation {
+                    before,
+                    after: current,
+                });
+            }
+        }
+        DragDraft::Pan { .. } => {}
         DragDraft::TwoPoint { tool, start, end } => {
             let dx = (end.x - start.x).abs();
             let dy = (end.y - start.y).abs();
@@ -1711,6 +2067,33 @@ fn commit_drag_draft(s: &mut EditorSlot, draft: DragDraft) {
 fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<LRESULT> {
     let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
     let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+
+    if !ctrl_down && key == VK_RETURN.0 {
+        let edit_text_ann = {
+            let s = slot_rc.borrow();
+            if !s.private_deferred && !s.doc.has_pending_redactions() {
+                s.selected_id
+                    .and_then(|id| s.doc.annotations.iter().find(|a| a.id() == id))
+                    .and_then(|ann| match ann {
+                        Annotation::Text { rect, .. } => Some((
+                            PointF {
+                                x: rect.left,
+                                y: rect.top,
+                            },
+                            ann.clone(),
+                        )),
+                        _ => None,
+                    })
+            } else {
+                None
+            }
+        };
+        if let Some((pt, ann)) = edit_text_ann {
+            let _ = spawn_editor_text(slot_rc, pt, Some(ann));
+            return Some(LRESULT(0));
+        }
+    }
+
     let mut s = slot_rc.borrow_mut();
 
     if ctrl_down {
@@ -1725,6 +2108,7 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
                 if changed {
                     s.doc = doc_clone;
                     s.base_bmp_dirty = true;
+                    s.reconcile_selection();
                     let _ = s.render();
                 }
                 return Some(LRESULT(0));
@@ -1734,6 +2118,7 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
                 if s.commands.redo(&mut doc_clone) {
                     s.doc = doc_clone;
                     s.base_bmp_dirty = true;
+                    s.reconcile_selection();
                     let _ = s.render();
                 }
                 return Some(LRESULT(0));
@@ -1742,17 +2127,71 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
                 s.pending_events.push(EditorEvent::CopyImage);
                 return Some(LRESULT(0));
             }
+            k if k == b'0' as u16 || k == 0x60 => {
+                s.reset_zoom();
+                sync_active_edit_geometry(&mut s);
+                let _ = s.render();
+                return Some(LRESULT(0));
+            }
+            k if k == VK_OEM_PLUS.0 || k == VK_ADD.0 => {
+                let (win_w, win_h) = s.window_dip_size();
+                s.zoom_around_dip(
+                    win_w * 0.5,
+                    (TOOLBAR_HEIGHT_DIP + win_h - STATUSBAR_HEIGHT_DIP) * 0.5,
+                    1.2,
+                );
+                sync_active_edit_geometry(&mut s);
+                let _ = s.render();
+                return Some(LRESULT(0));
+            }
+            k if k == VK_OEM_MINUS.0 || k == VK_SUBTRACT.0 => {
+                let (win_w, win_h) = s.window_dip_size();
+                s.zoom_around_dip(
+                    win_w * 0.5,
+                    (TOOLBAR_HEIGHT_DIP + win_h - STATUSBAR_HEIGHT_DIP) * 0.5,
+                    1.0 / 1.2,
+                );
+                sync_active_edit_geometry(&mut s);
+                let _ = s.render();
+                return Some(LRESULT(0));
+            }
             _ => {}
         }
     }
 
     match key {
+        k if k == VK_SPACE.0 => {
+            s.space_down = true;
+            Some(LRESULT(0))
+        }
         k if k == VK_ESCAPE.0 => {
             if s.drag.is_some() {
                 s.drag = None;
                 let _ = s.render();
+            } else if s.selected_id.is_some() {
+                s.selected_id = None;
+                let _ = s.render();
             } else {
                 s.pending_events.push(EditorEvent::RequestClose);
+            }
+            Some(LRESULT(0))
+        }
+        k if k == VK_DELETE.0 || k == VK_BACK.0 => {
+            if delete_selected_annotation(&mut s) {
+                let _ = s.render();
+            }
+            Some(LRESULT(0))
+        }
+        k if k == VK_LEFT.0 || k == VK_RIGHT.0 || k == VK_UP.0 || k == VK_DOWN.0 => {
+            let step = if shift_down { 10.0 } else { 1.0 };
+            let (dx, dy) = match key {
+                k if k == VK_LEFT.0 => (-step, 0.0),
+                k if k == VK_RIGHT.0 => (step, 0.0),
+                k if k == VK_UP.0 => (0.0, -step),
+                _ => (0.0, step),
+            };
+            if nudge_selected_annotation(&mut s, dx, dy) {
+                let _ = s.render();
             }
             Some(LRESULT(0))
         }
@@ -1760,57 +2199,216 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
             s.pending_events.push(EditorEvent::ConfirmPrivate);
             Some(LRESULT(0))
         }
+        k if k == b'V' as u16 => {
+            s.active_tool = ActiveTool::Select;
+            let _ = s.render();
+            Some(LRESULT(0))
+        }
         k if k == b'T' as u16 => {
             s.active_tool = ActiveTool::Text;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'A' as u16 => {
             s.active_tool = ActiveTool::Arrow;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'R' as u16 => {
             s.active_tool = ActiveTool::Rect;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'O' as u16 => {
             s.active_tool = ActiveTool::Ellipse;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'L' as u16 => {
             s.active_tool = ActiveTool::Line;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'P' as u16 => {
             s.active_tool = ActiveTool::Freehand;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'H' as u16 => {
             s.active_tool = ActiveTool::Highlighter;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'N' as u16 => {
             s.active_tool = ActiveTool::StepBadge;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'B' as u16 => {
             s.active_tool = ActiveTool::Redaction;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == b'C' as u16 => {
             s.active_tool = ActiveTool::Crop;
+            s.selected_id = None;
             let _ = s.render();
             Some(LRESULT(0))
         }
         _ => None,
+    }
+}
+
+fn hit_test_selection_handle(
+    s: &EditorSlot,
+    x_dip: f32,
+    y_dip: f32,
+) -> Option<(Annotation, ResizeHandle)> {
+    let sel_id = s.selected_id?;
+    let ann = s.doc.annotations.iter().find(|a| a.id() == sel_id)?;
+    for (handle, doc_pt) in ann.handles() {
+        let (hx, hy) = s.doc_to_dip(doc_pt);
+        if (hx - x_dip).abs() <= HANDLE_HALF_DIP + 4.0
+            && (hy - y_dip).abs() <= HANDLE_HALF_DIP + 4.0
+        {
+            return Some((ann.clone(), handle));
+        }
+    }
+    None
+}
+
+fn delete_selected_annotation(s: &mut EditorSlot) -> bool {
+    let Some(sel_id) = s.selected_id else {
+        return false;
+    };
+    let Some((index, ann)) = CommandStack::find_annotation(&s.doc, sel_id) else {
+        s.selected_id = None;
+        return false;
+    };
+    let removed = ann.clone();
+    s.apply_command(EditCommand::RemoveAnnotation {
+        index,
+        annotation: removed,
+    });
+    s.selected_id = None;
+    true
+}
+
+fn nudge_selected_annotation(s: &mut EditorSlot, dx: f32, dy: f32) -> bool {
+    let Some(sel_id) = s.selected_id else {
+        return false;
+    };
+    let Some(before) = s.doc.annotations.iter().find(|a| a.id() == sel_id).cloned() else {
+        s.selected_id = None;
+        return false;
+    };
+    let after = before.translated(dx, dy);
+    s.apply_command(EditCommand::ReplaceAnnotation { before, after });
+    true
+}
+
+fn draw_selection_overlay(
+    dc: &ID2D1DeviceContext,
+    slot: &EditorSlot,
+    ann: &Annotation,
+    accent_brush: &ID2D1SolidColorBrush,
+    handle_fill_brush: &ID2D1SolidColorBrush,
+) {
+    let bbox = ann.bounding_box();
+    let (l, t) = slot.doc_to_dip(PointF {
+        x: bbox.left,
+        y: bbox.top,
+    });
+    let (r, b) = slot.doc_to_dip(PointF {
+        x: bbox.right,
+        y: bbox.bottom,
+    });
+    let box_rect = D2D_RECT_F {
+        left: l - 3.0,
+        top: t - 3.0,
+        right: r + 3.0,
+        bottom: b + 3.0,
+    };
+    unsafe {
+        dc.DrawRectangle(&box_rect, accent_brush, 1.25, None);
+        for (_, pt) in ann.handles() {
+            let (hx, hy) = slot.doc_to_dip(pt);
+            let hr = D2D_RECT_F {
+                left: hx - HANDLE_HALF_DIP,
+                top: hy - HANDLE_HALF_DIP,
+                right: hx + HANDLE_HALF_DIP,
+                bottom: hy + HANDLE_HALF_DIP,
+            };
+            dc.FillRectangle(&hr, handle_fill_brush);
+            dc.DrawRectangle(&hr, accent_brush, 1.5, None);
+        }
+    }
+}
+
+fn sync_active_edit_geometry(s: &mut EditorSlot) {
+    let (ox, oy, zoom) = s.canvas_transform();
+    let scale = s.dpi.max(96) as f32 / 96.0;
+    let editor_hwnd = s.hwnd;
+    let Some(ref mut edit) = s.active_edit else {
+        return;
+    };
+
+    let canvas_x_dip = ox + edit.doc_point.x * zoom;
+    let canvas_y_dip = oy + edit.doc_point.y * zoom;
+    let x_px = (canvas_x_dip * scale).round() as i32;
+    let y_px = (canvas_y_dip * scale).round() as i32;
+    let w_px = (edit.doc_box_w * zoom * scale).round().clamp(140.0, 520.0) as i32;
+    let h_px = (edit.doc_box_h * zoom * scale).round().clamp(44.0, 240.0) as i32;
+    let new_font_height = -((edit.font_size_doc * zoom * scale)
+        .round()
+        .clamp(12.0, 48.0) as i32);
+
+    let mut screen_tl = POINT { x: x_px, y: y_px };
+    unsafe {
+        let _ = ClientToScreen(editor_hwnd, &mut screen_tl);
+        let _ = MoveWindow(edit.host_hwnd, screen_tl.x, screen_tl.y, w_px, h_px, true);
+        let _ = MoveWindow(edit.edit_hwnd, 0, 0, w_px, h_px, true);
+
+        if new_font_height != edit.font_height_px {
+            let new_hfont = CreateFontW(
+                new_font_height,
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                DEFAULT_QUALITY.0 as u32,
+                FF_SWISS.0 as u32,
+                w!("Segoe UI"),
+            );
+            if !new_hfont.is_invalid() {
+                SendMessageW(
+                    edit.edit_hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                    WPARAM(new_hfont.0 as usize),
+                    LPARAM(1),
+                );
+                if !edit.hfont.is_invalid() {
+                    let _ = DeleteObject(edit.hfont);
+                }
+                edit.hfont = new_hfont;
+                edit.font_height_px = new_font_height;
+            }
+        }
     }
 }
 
