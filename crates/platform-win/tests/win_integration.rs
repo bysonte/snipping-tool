@@ -14,7 +14,7 @@ use snip_platform_win::hotkeys::{
 };
 use snip_platform_win::topology::DisplayTopologyCache;
 use snip_platform_win::window_enum::{
-    enumerate_capturable_windows, hit_test_window, CapturableWindow,
+    enumerate_capturable_windows, hit_test_window, hit_test_window_with_bounds, CapturableWindow,
 };
 use snip_platform_win::OleGuard;
 use snip_render::export::{encode_dibv5, encode_png};
@@ -247,15 +247,28 @@ fn enumerate_capturable_windows_excludes_own_process_and_hit_tests_z_order() {
         CapturableWindow {
             hwnd_raw: 101,
             title: "Front".into(),
+            process_name: "code.exe".into(),
             bounds_px: PhysicalRect::from_xywh(100, 100, 300, 200),
+            window_rect_px: PhysicalRect::from_xywh(92, 92, 316, 216),
         },
         CapturableWindow {
             hwnd_raw: 102,
             title: "Back".into(),
+            process_name: String::new(),
             bounds_px: PhysicalRect::from_xywh(50, 50, 500, 400),
+            window_rect_px: PhysicalRect::from_xywh(50, 50, 500, 400),
         },
     ];
+    assert_eq!(z_list[0].display_label(), "code.exe — Front");
+    assert_eq!(z_list[1].display_label(), "Back");
     assert_eq!(hit_test_window(&z_list, 150, 150).unwrap().hwnd_raw, 101);
+    assert_eq!(hit_test_window(&z_list, 95, 95).unwrap().hwnd_raw, 102);
+    assert_eq!(
+        hit_test_window_with_bounds(&z_list, 95, 95, true)
+            .unwrap()
+            .hwnd_raw,
+        101
+    );
     assert_eq!(hit_test_window(&z_list, 60, 60).unwrap().hwnd_raw, 102);
     assert!(hit_test_window(&z_list, 10, 10).is_none());
 }

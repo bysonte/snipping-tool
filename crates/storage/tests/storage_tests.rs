@@ -166,6 +166,7 @@ fn config_roundtrip_and_readonly_target_error() {
     let paths = tmp.paths();
     let cfg = AppConfig::load_or_create(&paths).unwrap();
     assert_eq!(cfg.history_limit, 50);
+    assert_eq!(cfg.history_hotkey, "Ctrl+Shift+H");
 
     // Pointing output_dir to an existing regular file must fail validation cleanly
     let blocking_file = tmp.path.join("not_a_dir");

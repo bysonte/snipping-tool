@@ -1,12 +1,17 @@
 use std::mem::size_of;
+use std::path::Path;
 
 use snip_core::geometry::PhysicalRect;
 use snip_core::ports::CoreError;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
@@ -24,7 +29,30 @@ const EXCLUDED_SHELL_CLASSES: [&str; 4] = [
 pub struct CapturableWindow {
     pub hwnd_raw: isize,
     pub title: String,
+    pub process_name: String,
     pub bounds_px: PhysicalRect,
+    pub window_rect_px: PhysicalRect,
+}
+
+impl CapturableWindow {
+    pub fn effective_bounds(&self, include_frame_borders: bool) -> PhysicalRect {
+        if include_frame_borders {
+            self.window_rect_px
+        } else {
+            self.bounds_px
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let proc_name = self.process_name.trim();
+        let title = self.title.trim();
+        match (proc_name.is_empty(), title.is_empty()) {
+            (false, false) => format!("{proc_name} — {title}"),
+            (false, true) => proc_name.to_string(),
+            (true, false) => title.to_string(),
+            (true, true) => String::new(),
+        }
+    }
 }
 
 struct EnumCollector {
@@ -51,11 +79,21 @@ pub fn hit_test_window(
     screen_x_px: i32,
     screen_y_px: i32,
 ) -> Option<&CapturableWindow> {
+    hit_test_window_with_bounds(windows, screen_x_px, screen_y_px, false)
+}
+
+pub fn hit_test_window_with_bounds(
+    windows: &[CapturableWindow],
+    screen_x_px: i32,
+    screen_y_px: i32,
+    include_frame_borders: bool,
+) -> Option<&CapturableWindow> {
     windows.iter().find(|w| {
-        screen_x_px >= w.bounds_px.left
-            && screen_x_px < w.bounds_px.right
-            && screen_y_px >= w.bounds_px.top
-            && screen_y_px < w.bounds_px.bottom
+        let b = w.effective_bounds(include_frame_borders);
+        screen_x_px >= b.left
+            && screen_x_px < b.right
+            && screen_y_px >= b.top
+            && screen_y_px < b.bottom
     })
 }
 
@@ -99,22 +137,36 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
     }
 
-    let mut rect = RECT::default();
-    let dwm_res = DwmGetWindowAttribute(
+    let mut dwm_rect = RECT::default();
+    let dwm_ok = DwmGetWindowAttribute(
         hwnd,
         DWMWA_EXTENDED_FRAME_BOUNDS,
-        (&mut rect as *mut RECT).cast(),
+        (&mut dwm_rect as *mut RECT).cast(),
         size_of::<RECT>() as u32,
-    );
-    if dwm_res.is_err() && GetWindowRect(hwnd, &mut rect).is_err() {
-        return BOOL(1);
-    }
+    )
+    .is_ok();
+    let mut raw_rect = RECT::default();
+    let raw_ok = GetWindowRect(hwnd, &mut raw_rect).is_ok();
 
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
+    let (bounds_rect, window_rect) = match (dwm_ok, raw_ok) {
+        (true, true) => (dwm_rect, raw_rect),
+        (true, false) => (dwm_rect, dwm_rect),
+        (false, true) => (raw_rect, raw_rect),
+        (false, false) => return BOOL(1),
+    };
+
+    let w = bounds_rect.right - bounds_rect.left;
+    let h = bounds_rect.bottom - bounds_rect.top;
     if w < MIN_WINDOW_DIM_PX || h < MIN_WINDOW_DIM_PX {
         return BOOL(1);
     }
+    let rw = window_rect.right - window_rect.left;
+    let rh = window_rect.bottom - window_rect.top;
+    let window_rect_px = if rw >= MIN_WINDOW_DIM_PX && rh >= MIN_WINDOW_DIM_PX {
+        PhysicalRect::from_xywh(window_rect.left, window_rect.top, rw, rh)
+    } else {
+        PhysicalRect::from_xywh(bounds_rect.left, bounds_rect.top, w, h)
+    };
 
     let mut title_buf = [0u16; 256];
     let title_len = GetWindowTextW(hwnd, &mut title_buf);
@@ -123,12 +175,53 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     } else {
         String::new()
     };
+    let process_name = query_process_basename(pid);
 
     collector.windows.push(CapturableWindow {
         hwnd_raw: hwnd.0 as isize,
         title,
-        bounds_px: PhysicalRect::from_xywh(rect.left, rect.top, w, h),
+        process_name,
+        bounds_px: PhysicalRect::from_xywh(bounds_rect.left, bounds_rect.top, w, h),
+        window_rect_px,
     });
 
     BOOL(1)
+}
+
+struct ProcessHandleGuard(HANDLE);
+
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn query_process_basename(pid: u32) -> String {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+    let _guard = ProcessHandleGuard(handle);
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    if ok.is_err() || len == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_default()
 }

@@ -91,7 +91,9 @@ pub enum EditorEvent {
     WindowDeactivated,
     CopyImage,
     CopyPath,
+    DragFile,
     ConfirmPrivate,
+    RedactionPresetChanged(RedactionPreset),
     RequestClose,
 }
 
@@ -100,11 +102,13 @@ enum ToolbarItem {
     Tool(ActiveTool),
     Color(usize),
     Stroke(u8),
+    ToggleRedactionStyle,
     Undo,
     Redo,
     ClearCrop,
     CopyImage,
     CopyPath,
+    DragFile,
     ConfirmPrivate,
 }
 
@@ -362,6 +366,16 @@ impl EditorSlot {
             ));
             x += w + 3.0;
         };
+        if self.active_tool == ActiveTool::Redaction
+            || self.private_deferred
+            || self.doc.has_pending_redactions()
+        {
+            let lbl = match self.redaction_preset {
+                RedactionPreset::Solid => "Sólido",
+                RedactionPreset::Mosaic => "Mosaico",
+            };
+            add_btn(ToolbarItem::ToggleRedactionStyle, lbl, 56.0);
+        }
         add_btn(ToolbarItem::Undo, "↶", 26.0);
         add_btn(ToolbarItem::Redo, "↷", 26.0);
         if self.doc.crop_rect.is_some() {
@@ -369,6 +383,9 @@ impl EditorSlot {
         }
         add_btn(ToolbarItem::CopyImage, "Copiar", 50.0);
         add_btn(ToolbarItem::CopyPath, "Ruta", 40.0);
+        if !self.private_deferred && !self.doc.has_pending_redactions() {
+            add_btn(ToolbarItem::DragFile, "Arrastrar", 60.0);
+        }
         if self.private_deferred || self.doc.has_pending_redactions() {
             add_btn(ToolbarItem::ConfirmPrivate, "Confirmar", 70.0);
         }
@@ -697,6 +714,9 @@ impl EditorSlot {
                         let active = match item {
                             ToolbarItem::Tool(t) => t == self.active_tool,
                             ToolbarItem::Stroke(s) => (self.stroke_px.round() as u8) == s,
+                            ToolbarItem::ToggleRedactionStyle => {
+                                self.redaction_preset == RedactionPreset::Mosaic
+                            }
                             ToolbarItem::ConfirmPrivate => true,
                             _ => false,
                         };
@@ -864,7 +884,7 @@ impl EditorWindow {
         let max_h_dip = ((work.bottom - work.top) as f32 / scale - 48.0).max(560.0);
 
         let desired_w_dip =
-            (session.document.base_image.width as f32 + 64.0).clamp(1120.0, max_w_dip);
+            (session.document.base_image.width as f32 + 64.0).clamp(1160.0, max_w_dip);
         let desired_h_dip = (session.document.base_image.height as f32
             + TOOLBAR_HEIGHT_DIP
             + STATUSBAR_HEIGHT_DIP
@@ -1928,6 +1948,15 @@ fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
                 }
             }
         }
+        ToolbarItem::ToggleRedactionStyle => {
+            let next = match s.redaction_preset {
+                RedactionPreset::Solid => RedactionPreset::Mosaic,
+                RedactionPreset::Mosaic => RedactionPreset::Solid,
+            };
+            s.redaction_preset = next;
+            s.pending_events
+                .push(EditorEvent::RedactionPresetChanged(next));
+        }
         ToolbarItem::Undo => {
             let mut doc_clone = s.doc.clone();
             if s.commands.undo(&mut doc_clone) {
@@ -1951,6 +1980,7 @@ fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
         }
         ToolbarItem::CopyImage => s.pending_events.push(EditorEvent::CopyImage),
         ToolbarItem::CopyPath => s.pending_events.push(EditorEvent::CopyPath),
+        ToolbarItem::DragFile => s.pending_events.push(EditorEvent::DragFile),
         ToolbarItem::ConfirmPrivate => s.pending_events.push(EditorEvent::ConfirmPrivate),
     }
     let _ = s.render();

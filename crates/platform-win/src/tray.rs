@@ -118,7 +118,7 @@ impl TrayController {
             .map_err(|e| {
                 CoreError::CaptureUnsupported(format!("timer submenu append failed: {e}"))
             })?;
-        let history_item = MenuItem::new("Historial de capturas...", true, None);
+        let history_item = MenuItem::new("Historial de capturas...\tCtrl+Shift+H", true, None);
         let pick_dir = MenuItem::new("Carpeta de capturas...", true, None);
         let open_dir = MenuItem::new("Abrir carpeta de capturas", true, None);
         let print_screen_item = CheckMenuItem::new(

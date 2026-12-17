@@ -9,7 +9,7 @@ use snip_core::geometry::{
 use snip_core::ports::{CoreError, MonitorFrame};
 use snip_core::state::{CaptureMode, CapturePrivacy};
 use snip_platform_win::capture_dxgi::AdapterBundle;
-use snip_platform_win::window_enum::{hit_test_window, CapturableWindow};
+use snip_platform_win::window_enum::{hit_test_window_with_bounds, CapturableWindow};
 use windows::core::w;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -70,6 +70,7 @@ pub enum OverlayOutcome {
 struct SharedOverlayState {
     layouts: Vec<LogicalMonitorLayout>,
     mode: CaptureMode,
+    include_window_borders: bool,
     capturable_windows: Vec<CapturableWindow>,
     hovered_window_idx: Option<usize>,
     is_dragging: bool,
@@ -97,12 +98,10 @@ impl SharedOverlayState {
             CaptureMode::Window => {
                 let idx = self.hovered_window_idx?;
                 let win = self.capturable_windows.get(idx)?;
-                let (rect_dip, ref_dpi) = physical_rect_to_logical(win.bounds_px, &self.layouts)?;
-                let title = if win.title.trim().is_empty() {
-                    None
-                } else {
-                    Some(win.title.clone())
-                };
+                let bounds = win.effective_bounds(self.include_window_borders);
+                let (rect_dip, ref_dpi) = physical_rect_to_logical(bounds, &self.layouts)?;
+                let label = win.display_label();
+                let title = if label.is_empty() { None } else { Some(label) };
                 Some((rect_dip, ref_dpi, title))
             }
             CaptureMode::Rect | CaptureMode::Fullscreen => self
@@ -207,6 +206,7 @@ pub fn physical_rect_to_logical(
 
 enum ToolbarHit {
     SetMode(CaptureMode),
+    ToggleWindowBorders,
     Outcome(OverlayOutcome),
 }
 
@@ -225,10 +225,12 @@ struct MonitorOverlaySlot {
 }
 
 impl MonitorOverlaySlot {
-    fn toolbar_rects(&self) -> (D2D_RECT_F, [D2D_RECT_F; 5]) {
+    fn toolbar_rects(&self) -> (D2D_RECT_F, [D2D_RECT_F; 5], Option<D2D_RECT_F>) {
         let scale = self.dpi.max(96) as f32 / 96.0;
         let width_dip = self.width_px as f32 / scale;
-        let bar_w = 576.0f32;
+        let is_win_mode = self.shared.borrow().mode == CaptureMode::Window;
+        let extra_w = if is_win_mode { 104.0 } else { 0.0 };
+        let bar_w = 576.0f32 + extra_w;
         let bar_h = 38.0f32;
         let left = ((width_dip - bar_w) * 0.5).max(12.0);
         let top = 16.0f32;
@@ -250,37 +252,53 @@ impl MonitorOverlaySlot {
             right: left + 196.0,
             bottom: top + bar_h - 5.0,
         };
+        let (b_borders, right_cursor) = if is_win_mode {
+            let r = D2D_RECT_F {
+                left: left + 204.0,
+                top: top + 5.0,
+                right: left + 300.0,
+                bottom: top + bar_h - 5.0,
+            };
+            (Some(r), left + 308.0)
+        } else {
+            (None, left + 204.0)
+        };
         let b_full = D2D_RECT_F {
-            left: left + 204.0,
+            left: right_cursor,
             top: top + 5.0,
-            right: left + 356.0,
+            right: right_cursor + 152.0,
             bottom: top + bar_h - 5.0,
         };
         let b_timer = D2D_RECT_F {
-            left: left + 364.0,
+            left: right_cursor + 160.0,
             top: top + 5.0,
-            right: left + 452.0,
+            right: right_cursor + 248.0,
             bottom: top + bar_h - 5.0,
         };
         let b_cancel = D2D_RECT_F {
-            left: left + 460.0,
+            left: right_cursor + 256.0,
             top: top + 5.0,
             right: left + bar_w - 8.0,
             bottom: top + bar_h - 5.0,
         };
-        (bar, [b_rect, b_win, b_full, b_timer, b_cancel])
+        (bar, [b_rect, b_win, b_full, b_timer, b_cancel], b_borders)
     }
 
     fn hit_test_toolbar(&self, local_x_dip: f32, local_y_dip: f32) -> Option<ToolbarHit> {
         if !self.is_primary_bar {
             return None;
         }
-        let (_, [b_rect, b_win, b_full, b_timer, b_cancel]) = self.toolbar_rects();
+        let (_, [b_rect, b_win, b_full, b_timer, b_cancel], b_borders) = self.toolbar_rects();
         if in_rect(local_x_dip, local_y_dip, b_rect) {
             return Some(ToolbarHit::SetMode(CaptureMode::Rect));
         }
         if in_rect(local_x_dip, local_y_dip, b_win) {
             return Some(ToolbarHit::SetMode(CaptureMode::Window));
+        }
+        if let Some(br) = b_borders {
+            if in_rect(local_x_dip, local_y_dip, br) {
+                return Some(ToolbarHit::ToggleWindowBorders);
+            }
         }
         if in_rect(local_x_dip, local_y_dip, b_full) {
             return Some(ToolbarHit::Outcome(OverlayOutcome::Fullscreen));
@@ -430,12 +448,16 @@ impl MonitorOverlaySlot {
                     let h_px = (gs.height() * ref_scale).round() as i32;
                     let text_str = match win_title {
                         Some(title) => {
-                            let short: String = title.chars().take(28).collect();
+                            let short: String = title.chars().take(44).collect();
                             format!("{w_px} x {h_px} px · {short}")
                         }
                         None => format!("{w_px} x {h_px} px"),
                     };
-                    let pill_w = if win_title.is_some() { 290.0 } else { 114.0 };
+                    let pill_w = if win_title.is_some() {
+                        380.0f32.min((width_dip - 16.0).max(160.0))
+                    } else {
+                        114.0
+                    };
                     let label = HSTRING::from(text_str);
                     if let Ok(layout) =
                         self.dwrite
@@ -480,8 +502,12 @@ impl MonitorOverlaySlot {
             }
 
             if self.is_primary_bar {
-                let active_mode = self.shared.borrow().mode;
-                let (bar, [b_rect, b_win, b_full, b_timer, b_cancel]) = self.toolbar_rects();
+                let (active_mode, include_borders) = {
+                    let st = self.shared.borrow();
+                    (st.mode, st.include_window_borders)
+                };
+                let (bar, [b_rect, b_win, b_full, b_timer, b_cancel], b_borders) =
+                    self.toolbar_rects();
                 self.d2d_context.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: bar,
@@ -501,13 +527,26 @@ impl MonitorOverlaySlot {
                     None,
                 );
 
-                for (rect, is_active) in [
-                    (b_rect, active_mode == CaptureMode::Rect),
-                    (b_win, active_mode == CaptureMode::Window),
-                    (b_full, false),
-                    (b_timer, false),
-                    (b_cancel, false),
-                ] {
+                let mut draw_rects: Vec<(D2D_RECT_F, bool, &str)> = vec![
+                    (b_rect, active_mode == CaptureMode::Rect, "Rectángulo"),
+                    (b_win, active_mode == CaptureMode::Window, "Ventana"),
+                ];
+                if let Some(br) = b_borders {
+                    draw_rects.push((
+                        br,
+                        include_borders,
+                        if include_borders {
+                            "Con bordes"
+                        } else {
+                            "Sin sombras"
+                        },
+                    ));
+                }
+                draw_rects.push((b_full, false, "Pantalla completa"));
+                draw_rects.push((b_timer, false, "Temp. 3s"));
+                draw_rects.push((b_cancel, false, "Cancelar (Esc)"));
+
+                for (rect, is_active, txt) in draw_rects {
                     self.d2d_context.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect,
@@ -528,16 +567,6 @@ impl MonitorOverlaySlot {
                             None,
                         );
                     }
-                }
-
-                let labels = [
-                    ("Rectángulo", b_rect),
-                    ("Ventana", b_win),
-                    ("Pantalla completa", b_full),
-                    ("Temp. 3s", b_timer),
-                    ("Cancelar (Esc)", b_cancel),
-                ];
-                for (txt, rect) in labels {
                     let h = HSTRING::from(txt);
                     if let Ok(tl) = self.dwrite.CreateTextLayout(
                         h.as_wide(),
@@ -639,7 +668,7 @@ impl OverlayController {
             unsafe {
                 let _ = GetCursorPos(&mut pt);
             }
-            hit_test_window(&capturable_windows, pt.x, pt.y).and_then(|w| {
+            hit_test_window_with_bounds(&capturable_windows, pt.x, pt.y, false).and_then(|w| {
                 capturable_windows
                     .iter()
                     .position(|c| c.hwnd_raw == w.hwnd_raw)
@@ -872,15 +901,41 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 if next_mode == CaptureMode::Window {
                                     let mut pt = POINT::default();
                                     let _ = GetCursorPos(&mut pt);
-                                    st.hovered_window_idx =
-                                        hit_test_window(&st.capturable_windows, pt.x, pt.y)
-                                            .and_then(|w| {
-                                                st.capturable_windows
-                                                    .iter()
-                                                    .position(|c| c.hwnd_raw == w.hwnd_raw)
-                                            });
+                                    st.hovered_window_idx = hit_test_window_with_bounds(
+                                        &st.capturable_windows,
+                                        pt.x,
+                                        pt.y,
+                                        st.include_window_borders,
+                                    )
+                                    .and_then(|w| {
+                                        st.capturable_windows
+                                            .iter()
+                                            .position(|c| c.hwnd_raw == w.hwnd_raw)
+                                    });
                                 } else {
                                     st.hovered_window_idx = None;
+                                }
+                            }
+                            shared.borrow().render_all();
+                        }
+                        ToolbarHit::ToggleWindowBorders => {
+                            {
+                                let mut st = shared.borrow_mut();
+                                st.include_window_borders = !st.include_window_borders;
+                                if st.mode == CaptureMode::Window {
+                                    let mut pt = POINT::default();
+                                    let _ = GetCursorPos(&mut pt);
+                                    st.hovered_window_idx = hit_test_window_with_bounds(
+                                        &st.capturable_windows,
+                                        pt.x,
+                                        pt.y,
+                                        st.include_window_borders,
+                                    )
+                                    .and_then(|w| {
+                                        st.capturable_windows
+                                            .iter()
+                                            .position(|c| c.hwnd_raw == w.hwnd_raw)
+                                    });
                                 }
                             }
                             shared.borrow().render_all();
@@ -891,13 +946,19 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let mut st = shared.borrow_mut();
-                    let hit_bounds = hit_test_window(&st.capturable_windows, pt.x, pt.y)
-                        .map(|w| w.bounds_px)
-                        .or_else(|| {
-                            st.hovered_window_idx
-                                .and_then(|i| st.capturable_windows.get(i))
-                                .map(|w| w.bounds_px)
-                        });
+                    let inc_borders = st.include_window_borders;
+                    let hit_bounds = hit_test_window_with_bounds(
+                        &st.capturable_windows,
+                        pt.x,
+                        pt.y,
+                        inc_borders,
+                    )
+                    .map(|w| w.effective_bounds(inc_borders))
+                    .or_else(|| {
+                        st.hovered_window_idx
+                            .and_then(|i| st.capturable_windows.get(i))
+                            .map(|w| w.effective_bounds(inc_borders))
+                    });
                     if let Some(bounds_px) = hit_bounds {
                         if let Some((selection_dip, ref_dpi)) =
                             physical_rect_to_logical(bounds_px, &st.layouts)
@@ -950,12 +1011,17 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let _ = GetCursorPos(&mut pt);
                     let changed = {
                         let mut st = shared.borrow_mut();
-                        let next_idx = hit_test_window(&st.capturable_windows, pt.x, pt.y)
-                            .and_then(|w| {
-                                st.capturable_windows
-                                    .iter()
-                                    .position(|c| c.hwnd_raw == w.hwnd_raw)
-                            });
+                        let next_idx = hit_test_window_with_bounds(
+                            &st.capturable_windows,
+                            pt.x,
+                            pt.y,
+                            st.include_window_borders,
+                        )
+                        .and_then(|w| {
+                            st.capturable_windows
+                                .iter()
+                                .position(|c| c.hwnd_raw == w.hwnd_raw)
+                        });
                         if next_idx != st.hovered_window_idx {
                             st.hovered_window_idx = next_idx;
                             true
@@ -1041,12 +1107,37 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.drag_current_dip = None;
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
-                        st.hovered_window_idx = hit_test_window(&st.capturable_windows, pt.x, pt.y)
-                            .and_then(|w| {
-                                st.capturable_windows
-                                    .iter()
-                                    .position(|c| c.hwnd_raw == w.hwnd_raw)
-                            });
+                        st.hovered_window_idx = hit_test_window_with_bounds(
+                            &st.capturable_windows,
+                            pt.x,
+                            pt.y,
+                            st.include_window_borders,
+                        )
+                        .and_then(|w| {
+                            st.capturable_windows
+                                .iter()
+                                .position(|c| c.hwnd_raw == w.hwnd_raw)
+                        });
+                    }
+                    shared.borrow().render_all();
+                    Some(LRESULT(0))
+                } else if wparam.0 == b'B' as usize && shared.borrow().mode == CaptureMode::Window {
+                    {
+                        let mut st = shared.borrow_mut();
+                        st.include_window_borders = !st.include_window_borders;
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        st.hovered_window_idx = hit_test_window_with_bounds(
+                            &st.capturable_windows,
+                            pt.x,
+                            pt.y,
+                            st.include_window_borders,
+                        )
+                        .and_then(|w| {
+                            st.capturable_windows
+                                .iter()
+                                .position(|c| c.hwnd_raw == w.hwnd_raw)
+                        });
                     }
                     shared.borrow().render_all();
                     Some(LRESULT(0))

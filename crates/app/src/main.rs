@@ -36,7 +36,8 @@ use snip_platform_win::clipboard::Win32Clipboard;
 use snip_platform_win::dragdrop::{start_file_drag, DragDropOutcome};
 use snip_platform_win::hotkeys::{
     disable_native_print_screen, read_print_screen_state, restore_native_print_screen,
-    HotkeyManager, HK_CAPTURE_ID, HK_COUNTDOWN_ESC_ID, HK_PRINT_SCREEN_ID, HK_PRIVATE_CAPTURE_ID,
+    HotkeyManager, HK_CAPTURE_ID, HK_COUNTDOWN_ESC_ID, HK_HISTORY_ID, HK_PRINT_SCREEN_ID,
+    HK_PRIVATE_CAPTURE_ID,
 };
 use snip_platform_win::topology::DisplayTopologyCache;
 use snip_platform_win::tray::{
@@ -312,6 +313,11 @@ fn main() -> ExitCode {
     if let Err(err) = hotkeys.register(HK_PRIVATE_CAPTURE_ID, &config.private_capture_hotkey) {
         tracing::warn!("private_capture_hotkey register warning: {err}");
     }
+    if !config.history_hotkey.trim().is_empty() {
+        if let Err(err) = hotkeys.register(HK_HISTORY_ID, &config.history_hotkey) {
+            tracing::warn!("history_hotkey register warning: {err}");
+        }
+    }
     if config.capture_print_screen {
         if let Err(err) = hotkeys.register(HK_PRINT_SCREEN_ID, "PrintScreen") {
             tracing::warn!("PrintScreen register warning: {err}");
@@ -424,6 +430,8 @@ fn run_event_loop(
                     coord.cancel_overlay();
                     schedule_gpu_ttl(host.hwnd);
                 }
+            } else if hotkey_id == HK_HISTORY_ID {
+                toggle_history_window(paths, host.hwnd, ui_adapters, coord, &mut active_history);
             } else if hotkey_id == HK_CAPTURE_ID
                 || hotkey_id == HK_PRINT_SCREEN_ID
                 || hotkey_id == HK_PRIVATE_CAPTURE_ID
@@ -595,15 +603,13 @@ fn run_event_loop(
                     );
                 }
                 TrayCommand::ToggleHistory => {
-                    if active_history.is_some() {
-                        active_history = None;
-                        if coord.state.history_open {
-                            coord.dispatch(StateEvent::ToggleHistory);
-                        }
-                        schedule_gpu_ttl(host.hwnd);
-                    } else {
-                        open_history_window(paths, ui_adapters, coord, &mut active_history);
-                    }
+                    toggle_history_window(
+                        paths,
+                        host.hwnd,
+                        ui_adapters,
+                        coord,
+                        &mut active_history,
+                    );
                 }
                 TrayCommand::PickOutputDir => {
                     if let Ok(Some(new_dir)) =
@@ -1188,6 +1194,81 @@ fn run_event_loop(
                             }
                         }
                     }
+                    EditorEvent::RedactionPresetChanged(preset) => {
+                        coord.config.redaction_style = preset;
+                        let _ = coord.config.save(paths);
+                        tray.sync_checks(
+                            coord.config.capture_print_screen,
+                            coord.config.cli_path_format,
+                            coord.config.redaction_style,
+                        );
+                    }
+                    EditorEvent::DragFile => {
+                        if let (Some(ref ed), Some(ref mut sess)) =
+                            (&active_editor, &mut coord.active_editor)
+                        {
+                            ed.commit_open_text_if_any();
+                            ed.push_into_session(sess);
+                        }
+                        let blocked_by_privacy = coord.active_editor.as_ref().is_some_and(|s| {
+                            s.private_deferred || s.document.has_pending_redactions()
+                        });
+                        if blocked_by_privacy {
+                            if let Some(ref ed) = active_editor {
+                                ed.set_status_hint("Confirmá la censura antes de arrastrar");
+                            }
+                            continue;
+                        }
+                        if let Some(job) = coord
+                            .prepare_editor_export_job(ExportTrigger::ExplicitCopyPath, next_rev())
+                        {
+                            if let (Some(ref ed), Some(ref sess)) =
+                                (&active_editor, &coord.active_editor)
+                            {
+                                ed.pull_after_publish(sess);
+                            }
+                            if let Err(e) = export_worker.submit_and_flush(job) {
+                                if let Some(ref ed) = active_editor {
+                                    ed.set_status_hint(format!("Error al preparar archivo: {e}"));
+                                }
+                                continue;
+                            }
+                        } else if let Some(cap_id) =
+                            coord.active_editor.as_ref().map(|s| s.document.capture_id)
+                        {
+                            export_worker.flush_capture(cap_id);
+                        }
+                        drain_export_responses(
+                            host.hwnd,
+                            ui_adapters,
+                            coord,
+                            export_worker,
+                            &mut active_card,
+                            &mut active_editor,
+                            &active_history,
+                            &mut last_clipboard_rev_by_capture,
+                            &mut last_clipboard_ms_by_capture,
+                        );
+                        if let Some(path) = coord
+                            .active_editor
+                            .as_ref()
+                            .and_then(|s| s.public_path.clone())
+                        {
+                            let msg = match start_file_drag(host.hwnd, &path) {
+                                Ok(DragDropOutcome::Dropped) => "Archivo soltado".to_string(),
+                                Ok(DragDropOutcome::Cancelled) => "Arrastre cancelado".to_string(),
+                                Err(e) => {
+                                    coord.push_error(format!("editor dragdrop: {e}"));
+                                    format!("Error al arrastrar: {e}")
+                                }
+                            };
+                            if let Some(ref ed) = active_editor {
+                                ed.set_status_hint(msg);
+                            }
+                        } else if let Some(ref ed) = active_editor {
+                            ed.set_status_hint("No se pudo guardar archivo para arrastrar");
+                        }
+                    }
                     EditorEvent::RequestClose => {
                         close_or_discard_editor(
                             coord,
@@ -1581,6 +1662,24 @@ fn run_event_loop(
                 let _ = KillTimer(host_hwnd, COUNTDOWN_TIMER_ID);
             }
             hotkeys.unregister_escape();
+        }
+    }
+
+    fn toggle_history_window(
+        paths: &AppPaths,
+        host_hwnd: HWND,
+        ui_adapters: &mut AdapterPool,
+        coord: &mut MainCoordinator,
+        active_history: &mut Option<HistoryWindow>,
+    ) {
+        if active_history.is_some() {
+            *active_history = None;
+            if coord.state.history_open {
+                coord.dispatch(StateEvent::ToggleHistory);
+            }
+            schedule_gpu_ttl(host_hwnd);
+        } else {
+            open_history_window(paths, ui_adapters, coord, active_history);
         }
     }
 

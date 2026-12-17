@@ -18,6 +18,7 @@ pub const HK_PRINT_SCREEN_ID: i32 = 102;
 pub const HK_FULLSCREEN_ID: i32 = 103;
 pub const HK_PRIVATE_CAPTURE_ID: i32 = 104;
 pub const HK_COUNTDOWN_ESC_ID: i32 = 105;
+pub const HK_HISTORY_ID: i32 = 106;
 
 const PRINT_SCREEN_SUBKEY: &str = r"Control Panel\Keyboard";
 const PRINT_SCREEN_VALUE_NAME: &str = "PrintScreenKeyForSnippingEnabled";
