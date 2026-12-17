@@ -21,6 +21,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::coordinator::{ClipboardWritePolicy, ExportTrigger, PreparedExportJob};
+use crate::diagnostics::trim_process_working_set;
 
 struct ComMtaGuard {
     initialized: bool,
@@ -136,6 +137,7 @@ impl CaptureWorker {
                             .unwrap_or(gpu_ttl);
                         if remaining.is_zero() {
                             service.teardown();
+                            trim_process_working_set();
                             last_gpu_use = None;
                             tracing::info!("capture worker GPU evicted after idle TTL");
                             continue;
@@ -144,6 +146,7 @@ impl CaptureWorker {
                             Ok(c) => c,
                             Err(RecvTimeoutError::Timeout) => {
                                 service.teardown();
+                                trim_process_working_set();
                                 last_gpu_use = None;
                                 tracing::info!("capture worker GPU evicted after idle TTL");
                                 continue;
@@ -414,6 +417,7 @@ impl ExportWorker {
                                 if remaining.is_zero() {
                                     drop(state);
                                     renderer.teardown();
+                                    trim_process_working_set();
                                     tracing::info!("export worker GPU evicted after idle TTL");
                                     state = lock.lock().unwrap();
                                     continue;
@@ -425,6 +429,7 @@ impl ExportWorker {
                                 {
                                     drop(state);
                                     renderer.teardown();
+                                    trim_process_working_set();
                                     tracing::info!("export worker GPU evicted after idle TTL");
                                     state = lock.lock().unwrap();
                                 }

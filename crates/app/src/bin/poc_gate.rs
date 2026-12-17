@@ -271,6 +271,7 @@ fn run_automated_gate(monitors: &[MonitorInfo], tracker: Arc<ResourceTracker>) -
     pool.teardown();
     std::thread::sleep(Duration::from_millis(200));
     pump_pending_messages();
+    snip_app::diagnostics::trim_process_working_set();
 
     let gpu_zero = tracker.all_zero();
     println!(

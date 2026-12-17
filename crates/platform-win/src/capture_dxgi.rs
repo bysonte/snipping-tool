@@ -14,20 +14,20 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGIFactory6, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_UNSUPPORTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
-use crate::hdr::{stitch_plan_gpu, tonemap_fp16_buffer};
+use crate::hdr::{stitch_plan_gpu, tonemap_dxgi_texture, tonemap_fp16_buffer};
 use crate::topology::DisplayTopologyCache;
 
 pub struct AdapterBundle {
@@ -152,6 +152,18 @@ impl AdapterBundle {
             .cast()
             .map_err(|e| CoreError::DeviceLost(format!("cast ID2D1DeviceContext: {e:?}")))
     }
+
+    pub fn trim(&self) {
+        unsafe {
+            self.d3d_context.ClearState();
+            self.d3d_context.Flush();
+        }
+        if let Ok(dxgi3) = self.d3d_device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -187,6 +199,12 @@ impl AdapterPool {
     }
 
     pub fn teardown(&mut self) {
+        for bundle in self.adapters.values() {
+            bundle.trim();
+        }
+        if let Some(ref bundle) = self.warp_fallback {
+            bundle.trim();
+        }
         self.adapters.clear();
         self.warp_fallback = None;
         self.last_used = None;
@@ -280,23 +298,38 @@ impl DxgiCaptureService {
         unsafe { tex.GetDesc(&mut desc) };
 
         let (bgra_bytes, was_hdr, tonemap_ms) = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            let fp16_bytes = readback_d3d_texture(
-                &bundle.d3d_device,
-                &bundle.d3d_context,
-                &tex,
-                desc.Width,
-                desc.Height,
-                8,
-            )?;
-            let (sdr, tm_ms) = tonemap_fp16_buffer(
+            match tonemap_dxgi_texture(
                 &bundle.d2d_context,
-                &fp16_bytes,
+                &tex,
                 desc.Width,
                 desc.Height,
                 mon.sdr_white_level,
                 mon.max_luminance,
-            )?;
-            (sdr, true, tm_ms)
+            ) {
+                Ok((sdr, tm_ms)) => (sdr, true, tm_ms),
+                Err(err) => {
+                    tracing::warn!(
+                        "zero-copy tonemap failed ({err}), falling back to CPU readback"
+                    );
+                    let fp16_bytes = readback_d3d_texture(
+                        &bundle.d3d_device,
+                        &bundle.d3d_context,
+                        &tex,
+                        desc.Width,
+                        desc.Height,
+                        8,
+                    )?;
+                    let (sdr, tm_ms) = tonemap_fp16_buffer(
+                        &bundle.d2d_context,
+                        &fp16_bytes,
+                        desc.Width,
+                        desc.Height,
+                        mon.sdr_white_level,
+                        mon.max_luminance,
+                    )?;
+                    (sdr, true, tm_ms)
+                }
+            }
         } else {
             let sdr = readback_d3d_texture(
                 &bundle.d3d_device,
@@ -441,7 +474,7 @@ fn acquire_output_texture(
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { src_tex.GetDesc(&mut desc) };
                 desc.Usage = D3D11_USAGE_DEFAULT;
-                desc.BindFlags = 0;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
                 desc.CPUAccessFlags = 0;
                 desc.MiscFlags = 0;
 

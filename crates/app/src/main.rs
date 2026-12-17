@@ -13,7 +13,9 @@ use std::time::Duration;
 use snip_app::coordinator::{
     ActiveCaptureOutcome, AppCoordinator, ExportTrigger, ReopenResolution,
 };
-use snip_app::diagnostics::{build_diagnostic_report, DiagnosticInput, PipelineTimings};
+use snip_app::diagnostics::{
+    build_diagnostic_report, trim_process_working_set, DiagnosticInput, PipelineTimings,
+};
 use snip_app::ui::countdown::CountdownWindow;
 use snip_app::ui::editor::{EditorEvent, EditorWindow};
 use snip_app::ui::floating_card::{FloatingCardAction, FloatingCardViewModel, FloatingCardWindow};
@@ -515,8 +517,9 @@ fn run_event_loop(
                     && active_countdown.is_none()
                     && active_history.is_none()
                     && in_flight_capture_req.is_none()
+                    && ui_adapters.evict_if_idle(Duration::from_millis(u64::from(GPU_TTL_MS)))
                 {
-                    let _ = ui_adapters.evict_if_idle(Duration::from_millis(u64::from(GPU_TTL_MS)));
+                    trim_process_working_set();
                 }
             }
         }

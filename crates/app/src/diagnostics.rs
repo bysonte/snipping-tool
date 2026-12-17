@@ -2,6 +2,14 @@ use std::fmt::Write;
 
 use snip_core::geometry::MonitorDescriptor;
 use snip_storage::config::PrintScreenBackup;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+pub fn trim_process_working_set() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PipelineTimings {

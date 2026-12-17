@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
 
 pub struct RenderDevice {
     pub d3d_device: Option<ID3D11Device>,
@@ -112,6 +112,19 @@ impl RenderDevice {
         self.dwrite_factory = None;
         self.d2d_device = None;
         self.d2d_factory = None;
+        if let Some(ref ctx) = self.d3d_context {
+            unsafe {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+        }
+        if let Some(ref dev) = self.d3d_device {
+            if let Ok(dxgi3) = dev.cast::<IDXGIDevice3>() {
+                unsafe {
+                    dxgi3.Trim();
+                }
+            }
+        }
         self.d3d_context = None;
         self.d3d_device = None;
     }

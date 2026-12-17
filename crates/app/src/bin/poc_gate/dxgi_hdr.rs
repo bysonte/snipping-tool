@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1ColorManagement, CLSID_D2D1HdrToneMap, CLSID_D2D1WhiteLevelAdjustment,
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1ColorContext, ID2D1ColorContext1, ID2D1Device,
     ID2D1DeviceContext, ID2D1DeviceContext5, ID2D1Effect, ID2D1Factory1, ID2D1Image,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_16BPC_FLOAT,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_16BPC_FLOAT,
     D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT,
     D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_HDRTONEMAP_DISPLAY_MODE_SDR,
@@ -30,18 +30,18 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGIFactory6, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_UNSUPPORTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGIFactory6,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, IDXGISurface, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 use crate::metrics::ResourceTracker;
@@ -233,8 +233,30 @@ impl CapturePool {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
 
-        let (bgra_bytes, tonemap_ms, source_format) =
-            if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        let (bgra_bytes, tonemap_ms, source_format) = if desc.Format
+            == DXGI_FORMAT_R16G16B16A16_FLOAT
+        {
+            let surface_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let zero_copy_bmp = texture
+                .cast::<IDXGISurface>()
+                .ok()
+                .and_then(|surface| unsafe {
+                    ctx.d2d_context
+                        .CreateBitmapFromDxgiSurface(&surface, Some(&surface_props))
+                        .ok()
+                });
+            let src_bmp = if let Some(bmp) = zero_copy_bmp {
+                bmp
+            } else {
                 let mut hdr_bytes = readback_d3d_texture(
                     &ctx.d3d_device,
                     &ctx.d3d_context,
@@ -243,8 +265,7 @@ impl CapturePool {
                     desc.Height,
                     8,
                 )?;
-                // Build source bitmap on D2D context and run HDR->SDR 3-effect graph
-                let props = D2D1_BITMAP_PROPERTIES1 {
+                let cpu_props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_R16G16B16A16_FLOAT,
                         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -253,7 +274,7 @@ impl CapturePool {
                     dpiY: 96.0,
                     ..Default::default()
                 };
-                let src_bmp = unsafe {
+                let bmp = unsafe {
                     ctx.d2d_context.CreateBitmap(
                         D2D_SIZE_U {
                             width: desc.Width,
@@ -261,30 +282,32 @@ impl CapturePool {
                         },
                         Some(hdr_bytes.as_ptr().cast()),
                         desc.Width * 8,
-                        &props,
+                        &cpu_props,
                     )?
                 };
                 hdr_bytes.clear();
-                let (sdr_bytes, tm_ms) = run_hdr_tonemap_graph(
-                    &ctx.d2d_context,
-                    &src_bmp.cast::<ID2D1Image>()?,
-                    desc.Width,
-                    desc.Height,
-                    monitor.sdr_white_level_raw,
-                    monitor.max_luminance,
-                )?;
-                (sdr_bytes, tm_ms, "R16G16B16A16_FLOAT")
-            } else {
-                let sdr_bytes = readback_d3d_texture(
-                    &ctx.d3d_device,
-                    &ctx.d3d_context,
-                    &texture,
-                    desc.Width,
-                    desc.Height,
-                    4,
-                )?;
-                (sdr_bytes, 0.0, "B8G8R8A8_UNORM")
+                bmp
             };
+            let (sdr_bytes, tm_ms) = run_hdr_tonemap_graph(
+                &ctx.d2d_context,
+                &src_bmp.cast::<ID2D1Image>()?,
+                desc.Width,
+                desc.Height,
+                monitor.sdr_white_level_raw,
+                monitor.max_luminance,
+            )?;
+            (sdr_bytes, tm_ms, "R16G16B16A16_FLOAT")
+        } else {
+            let sdr_bytes = readback_d3d_texture(
+                &ctx.d3d_device,
+                &ctx.d3d_context,
+                &texture,
+                desc.Width,
+                desc.Height,
+                4,
+            )?;
+            (sdr_bytes, 0.0, "B8G8R8A8_UNORM")
+        };
 
         Ok(CapturedFrame {
             width: desc.Width,
@@ -297,6 +320,17 @@ impl CapturePool {
     }
 
     pub fn teardown(&mut self) {
+        for ctx in self.adapters.values() {
+            unsafe {
+                ctx.d3d_context.ClearState();
+                ctx.d3d_context.Flush();
+            }
+            if let Ok(dxgi3) = ctx.d3d_device.cast::<IDXGIDevice3>() {
+                unsafe {
+                    dxgi3.Trim();
+                }
+            }
+        }
         self.adapters.clear();
     }
 }
@@ -409,7 +443,7 @@ fn acquire_output_texture(
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { src_tex.GetDesc(&mut desc) };
                 desc.Usage = D3D11_USAGE_DEFAULT;
-                desc.BindFlags = 0;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
                 desc.CPUAccessFlags = 0;
                 desc.MiscFlags = 0;
 
