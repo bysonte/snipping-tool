@@ -1,0 +1,6 @@
+/target
+*.tmp
+*.pdb
+*.log
+logs/
+captures_test/

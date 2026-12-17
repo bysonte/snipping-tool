@@ -1,0 +1,23 @@
+[package]
+name = "snip-render"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+snip-core = { path = "../core" }
+png = { workspace = true }
+tracing = { workspace = true }
+
+[dependencies.windows]
+workspace = true
+features = [
+  "Foundation_Numerics",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+]

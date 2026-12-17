@@ -1,0 +1,32 @@
+[workspace]
+members = [
+  "crates/core",
+  "crates/render",
+  "crates/platform-win",
+  "crates/storage",
+  "crates/app",
+]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace.dependencies]
+windows = "0.58"
+tray-icon = "0.19"
+muda = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+png = "0.17"
+directories = "5.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "parsing", "serde", "local-offset"] }
+uuid = { version = "1.11", features = ["v7", "serde"] }
+sha2 = "0.10"
+winresource = "0.1"

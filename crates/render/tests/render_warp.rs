@@ -1,0 +1,212 @@
+use std::sync::Arc;
+
+use snip_core::document::{
+    Annotation, AnnotationId, CaptureId, ColorRgba8, Document, PointF, RectF, RedactionRegion,
+    RedactionStyle, RgbaBuffer, ShapeKind, TextBgStyle,
+};
+use snip_core::geometry::PhysicalRect;
+use snip_render::device::RenderDevice;
+use snip_render::export::{
+    burn_redactions, decode_png, encode_dibv5, encode_png, generate_thumbnail,
+    rasterize_document_offscreen, resize_max_long_edge, THUMB_MAX_WIDTH_PX,
+};
+
+fn build_gradient_image(w: u32, h: u32) -> RgbaBuffer {
+    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            bytes.push(((x * 255) / w.max(1)) as u8);
+            bytes.push(((y * 255) / h.max(1)) as u8);
+            bytes.push(((x ^ y) & 0xff) as u8);
+            bytes.push(255);
+        }
+    }
+    RgbaBuffer::new_checked(w, h, bytes).unwrap()
+}
+
+#[test]
+fn warp_device_lifecycle_and_resize_and_thumbnail() {
+    let mut dev = RenderDevice::new_warp().expect("WARP RenderDevice should initialize");
+    assert!(dev.is_active());
+    let dc = dev.create_context().expect("D2D context from WARP");
+
+    let large = build_gradient_image(800, 400);
+    let capped = resize_max_long_edge(Some(&dc), &large, Some(400)).unwrap();
+    assert_eq!(capped.width, 400);
+    assert_eq!(capped.height, 200);
+
+    let thumb = generate_thumbnail(Some(&dc), &large).unwrap();
+    assert_eq!(thumb.width, THUMB_MAX_WIDTH_PX);
+    assert_eq!(thumb.height, 160);
+
+    // Small capture must not upscale thumbnail
+    let small = build_gradient_image(120, 80);
+    let small_thumb = generate_thumbnail(Some(&dc), &small).unwrap();
+    assert_eq!(small_thumb.width, 120);
+    assert_eq!(small_thumb.height, 80);
+
+    drop(dc);
+    dev.teardown();
+    assert!(!dev.is_active());
+}
+
+#[test]
+fn burn_redactions_solid_and_mosaic_eliminates_original_pixels() {
+    let w = 64u32;
+    let h = 64u32;
+    let src = build_gradient_image(w, h);
+
+    let solid_color = ColorRgba8::new(10, 20, 30, 255);
+    let solid_rect = PhysicalRect::from_xywh(8, 8, 16, 16);
+    let mosaic_rect = PhysicalRect::from_xywh(32, 32, 16, 16);
+
+    let redacted = burn_redactions(
+        &src,
+        &[
+            RedactionRegion {
+                id: AnnotationId::new_v7(),
+                rect: solid_rect,
+                style: RedactionStyle::Solid(solid_color),
+            },
+            RedactionRegion {
+                id: AnnotationId::new_v7(),
+                rect: mosaic_rect,
+                style: RedactionStyle::Mosaic { block_px: 16 },
+            },
+        ],
+    );
+
+    // Every pixel in solid region equals solid_color
+    for y in solid_rect.top..solid_rect.bottom {
+        for x in solid_rect.left..solid_rect.right {
+            let i = ((y as u32 * w + x as u32) * 4) as usize;
+            assert_eq!(&redacted.bytes[i..i + 4], &[10, 20, 30, 255]);
+        }
+    }
+
+    // Every pixel inside the 16x16 mosaic block has identical uniform average
+    let first_idx = ((mosaic_rect.top as u32 * w + mosaic_rect.left as u32) * 4) as usize;
+    let block_rgb = [
+        redacted.bytes[first_idx],
+        redacted.bytes[first_idx + 1],
+        redacted.bytes[first_idx + 2],
+        redacted.bytes[first_idx + 3],
+    ];
+    for y in mosaic_rect.top..mosaic_rect.bottom {
+        for x in mosaic_rect.left..mosaic_rect.right {
+            let i = ((y as u32 * w + x as u32) * 4) as usize;
+            assert_eq!(&redacted.bytes[i..i + 4], &block_rgb);
+        }
+    }
+}
+
+#[test]
+fn png_roundtrip_and_dibv5_header_format() {
+    let mut buf = RgbaBuffer::new_checked(2, 2, vec![0; 16]).unwrap();
+    // Top row: Red, Green; Bottom row: Blue, White
+    buf.bytes = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, // y=0
+        0, 0, 255, 255, 255, 255, 255, 255, // y=1
+    ];
+
+    let png_bytes = encode_png(&buf).expect("encode_png");
+    let decoded = decode_png(&png_bytes).expect("decode_png");
+    assert_eq!(decoded, buf);
+
+    let dib = encode_dibv5(&buf);
+    assert_eq!(dib.len(), 124 + 16);
+    assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 124);
+    assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+    assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2); // bottom-up
+    assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+    assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 3); // BI_BITFIELDS
+                                                                        // Bottom-up first row in DIB must be y=1 (Blue in BGRA: [255, 0, 0, 255])
+    assert_eq!(&dib[124..128], &[255, 0, 0, 255]);
+    // Bottom-up second row, pixel 0 must be y=0 (Red in BGRA: [0, 0, 255, 255])
+    assert_eq!(&dib[132..136], &[0, 0, 255, 255]);
+}
+
+#[test]
+fn render_document_export_composes_all_annotations_and_crop() {
+    let dev = RenderDevice::new_warp().expect("WARP");
+    let dc = dev.create_context().expect("dc");
+    let dwrite = dev.dwrite().expect("dwrite");
+
+    let base = Arc::new(RgbaBuffer::new_checked(240, 180, vec![25u8; 240 * 180 * 4]).unwrap());
+    let mut doc = Document::new(CaptureId::new_v7(), base);
+    doc.crop_rect = Some(PhysicalRect::from_xywh(20, 10, 200, 150));
+    doc.redactions.push(RedactionRegion {
+        id: AnnotationId::new_v7(),
+        rect: PhysicalRect::from_xywh(30, 20, 32, 16),
+        style: RedactionStyle::Solid(ColorRgba8::new(12, 14, 18, 255)),
+    });
+    doc.annotations.push(Annotation::Highlighter {
+        id: AnnotationId::new_v7(),
+        points: vec![PointF { x: 40.0, y: 60.0 }, PointF { x: 180.0, y: 60.0 }],
+        stroke_px: 14.0,
+        color: ColorRgba8::new(250, 204, 21, 110),
+    });
+    doc.annotations.push(Annotation::Freehand {
+        id: AnnotationId::new_v7(),
+        points: vec![
+            PointF { x: 40.0, y: 90.0 },
+            PointF { x: 80.0, y: 110.0 },
+            PointF { x: 120.0, y: 95.0 },
+        ],
+        stroke_px: 3.0,
+        color: ColorRgba8::new(56, 189, 248, 255),
+    });
+    doc.annotations.push(Annotation::Shape {
+        id: AnnotationId::new_v7(),
+        kind: ShapeKind::Rect,
+        bounds: RectF {
+            left: 140.0,
+            top: 80.0,
+            right: 195.0,
+            bottom: 130.0,
+        },
+        stroke_px: 3.0,
+        fill: None,
+        color: ColorRgba8::new(239, 68, 68, 255),
+    });
+    doc.annotations.push(Annotation::Arrow {
+        id: AnnotationId::new_v7(),
+        start: PointF { x: 30.0, y: 140.0 },
+        end: PointF { x: 130.0, y: 140.0 },
+        stroke_px: 4.0,
+        color: ColorRgba8::new(34, 197, 94, 255),
+    });
+    doc.annotations.push(Annotation::StepBadge {
+        id: AnnotationId::new_v7(),
+        center: PointF { x: 170.0, y: 35.0 },
+        radius_px: 13.0,
+        color: ColorRgba8::new(239, 68, 68, 255),
+    });
+    doc.annotations.push(Annotation::Text {
+        id: AnnotationId::new_v7(),
+        rect: RectF {
+            left: 70.0,
+            top: 22.0,
+            right: 160.0,
+            bottom: 50.0,
+        },
+        content: "Paso crítico".into(),
+        font_size_px: 16.0,
+        color: ColorRgba8::new(255, 255, 255, 255),
+        bg: TextBgStyle::Pill(ColorRgba8::new(15, 23, 42, 220)),
+    });
+
+    let out1 = rasterize_document_offscreen(&dc, dwrite, &doc).expect("rasterize 1");
+    let out2 = rasterize_document_offscreen(&dc, dwrite, &doc).expect("rasterize 2");
+    assert_eq!(out1.width, 200);
+    assert_eq!(out1.height, 150);
+    assert_eq!(out1, out2);
+
+    // Verify redaction pixel (cropped (30-20=10, 20-10=10)) equals solid redaction RGB
+    let red_idx = (10 * 200 + 10) * 4;
+    assert_eq!(&out1.bytes[red_idx..red_idx + 3], &[12, 14, 18]);
+
+    // Verify step badge at cropped (170-20=150, 35-10=25) was painted (non-background)
+    let badge_idx = (25 * 200 + 150) * 4;
+    assert_ne!(&out1.bytes[badge_idx..badge_idx + 3], &[25, 25, 25]);
+}
