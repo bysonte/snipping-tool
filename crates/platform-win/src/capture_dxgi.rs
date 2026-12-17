@@ -154,36 +154,31 @@ impl AdapterBundle {
     }
 }
 
-pub struct DxgiCaptureService {
-    topology_cache: DisplayTopologyCache,
+#[derive(Default)]
+pub struct AdapterPool {
     adapters: HashMap<u32, AdapterBundle>,
     warp_fallback: Option<AdapterBundle>,
     last_used: Option<Instant>,
 }
 
-impl Default for DxgiCaptureService {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DxgiCaptureService {
+impl AdapterPool {
     pub fn new() -> Self {
-        Self {
-            topology_cache: DisplayTopologyCache::new(),
-            adapters: HashMap::new(),
-            warp_fallback: None,
-            last_used: None,
-        }
+        Self::default()
     }
 
-    pub fn invalidate_topology(&mut self) {
-        self.topology_cache.invalidate();
+    pub fn is_active(&self) -> bool {
+        !self.adapters.is_empty() || self.warp_fallback.is_some()
+    }
+
+    pub fn touch(&mut self) {
+        if self.is_active() {
+            self.last_used = Some(Instant::now());
+        }
     }
 
     pub fn evict_if_idle(&mut self, ttl: Duration) -> bool {
         if let Some(ts) = self.last_used {
-            if ts.elapsed() >= ttl && (!self.adapters.is_empty() || self.warp_fallback.is_some()) {
+            if ts.elapsed() >= ttl && self.is_active() {
                 self.teardown();
                 return true;
             }
@@ -214,6 +209,49 @@ impl DxgiCaptureService {
         }
         Ok(self.warp_fallback.as_ref().expect("inserted warp bundle"))
     }
+}
+
+pub struct DxgiCaptureService {
+    topology_cache: DisplayTopologyCache,
+    pool: AdapterPool,
+}
+
+impl Default for DxgiCaptureService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DxgiCaptureService {
+    pub fn new() -> Self {
+        Self {
+            topology_cache: DisplayTopologyCache::new(),
+            pool: AdapterPool::new(),
+        }
+    }
+
+    pub fn invalidate_topology(&mut self) {
+        self.topology_cache.invalidate();
+    }
+
+    pub fn is_gpu_active(&self) -> bool {
+        self.pool.is_active()
+    }
+
+    pub fn evict_if_idle(&mut self, ttl: Duration) -> bool {
+        self.pool.evict_if_idle(ttl)
+    }
+
+    pub fn teardown(&mut self) {
+        self.pool.teardown();
+    }
+
+    pub fn adapter_bundle_for(
+        &mut self,
+        adapter_index: Option<u32>,
+    ) -> Result<&AdapterBundle, CoreError> {
+        self.pool.adapter_bundle_for(adapter_index)
+    }
 
     fn capture_single_monitor(
         &mut self,
@@ -232,11 +270,7 @@ impl DxgiCaptureService {
             ))
         })?;
 
-        let _ = self.adapter_bundle_for(Some(adapter_index))?;
-        let bundle = self
-            .adapters
-            .get(&adapter_index)
-            .expect("adapter bundle ready");
+        let bundle = self.pool.adapter_bundle_for(Some(adapter_index))?;
 
         let acquire_start = Instant::now();
         let tex = acquire_output_texture(bundle, adapter_index, output_index)?;
@@ -298,7 +332,7 @@ impl CapturePort for DxgiCaptureService {
         for mon in &monitors {
             frames.push(self.capture_single_monitor(mon)?);
         }
-        self.last_used = Some(Instant::now());
+        self.pool.touch();
         Ok(DesktopSnapshot { monitors, frames })
     }
 

@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use snip_core::path_format::PathProfile;
@@ -7,7 +9,9 @@ use snip_core::ports::CoreError;
 use snip_storage::config::RedactionPreset;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
@@ -15,7 +19,7 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
     MB_SETFOREGROUND, MB_YESNO, SW_SHOWNORMAL,
 };
 
@@ -78,6 +82,7 @@ pub struct TrayController {
     path_win_item: CheckMenuItem,
     path_wsl_item: CheckMenuItem,
     ids: Vec<(MenuId, TrayCommand)>,
+    menu_queue: Option<Arc<Mutex<VecDeque<MenuEvent>>>>,
 }
 
 impl TrayController {
@@ -85,6 +90,15 @@ impl TrayController {
         capture_print_screen: bool,
         path_profile: PathProfile,
         redaction_preset: RedactionPreset,
+    ) -> Result<Self, CoreError> {
+        Self::create_with_wake(capture_print_screen, path_profile, redaction_preset, None)
+    }
+
+    pub fn create_with_wake(
+        capture_print_screen: bool,
+        path_profile: PathProfile,
+        redaction_preset: RedactionPreset,
+        wake_target: Option<(HWND, u32)>,
     ) -> Result<Self, CoreError> {
         let menu = Menu::new();
         let cap_rect = MenuItem::new("Capturar área\tCtrl+Shift+S", true, None);
@@ -165,6 +179,28 @@ impl TrayController {
         ])
         .map_err(|e| CoreError::CaptureUnsupported(format!("menu append failed: {e}")))?;
 
+        let menu_queue = if let Some((hwnd, wake_msg)) = wake_target {
+            let queue = Arc::new(Mutex::new(VecDeque::new()));
+            let q_cb = Arc::clone(&queue);
+            let hwnd_raw = hwnd.0 as isize;
+            MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+                if let Ok(mut g) = q_cb.lock() {
+                    g.push_back(ev);
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut c_void),
+                        wake_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }));
+            Some(queue)
+        } else {
+            None
+        };
+
         let icon = build_tray_icon()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -211,12 +247,15 @@ impl TrayController {
             path_win_item,
             path_wsl_item,
             ids,
+            menu_queue,
         })
     }
 
     pub fn poll_command(&self) -> Option<TrayCommand> {
-        let Ok(ev) = MenuEvent::receiver().try_recv() else {
-            return None;
+        let ev = if let Some(ref queue) = self.menu_queue {
+            queue.lock().ok()?.pop_front()?
+        } else {
+            MenuEvent::receiver().try_recv().ok()?
         };
         self.ids
             .iter()

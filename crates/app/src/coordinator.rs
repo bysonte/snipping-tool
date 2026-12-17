@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::diagnostics::PipelineTimings;
 use snip_core::commands::CommandStack;
 use snip_core::document::{
     CaptureId, Document, EntryMeta, EntryPayload, RgbaBuffer, ENTRY_SCHEMA_VERSION,
@@ -44,6 +45,7 @@ pub struct ActiveCaptureOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportTrigger {
+    InitialCapture,
     WindowDeactivated,
     ExplicitCopyImage,
     ExplicitCopyPath,
@@ -58,6 +60,32 @@ impl ExportTrigger {
             Self::ExplicitCopyImage | Self::ExplicitCopyPath | Self::ExplicitConfirmPrivate
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWritePolicy {
+    Always,
+    IfOwner { expected_seq: u32 },
+    Never,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedExportJob {
+    pub capture_id: CaptureId,
+    pub revision_id: u64,
+    pub trigger: ExportTrigger,
+    pub document: Document,
+    pub has_burned_redactions: bool,
+    pub was_private_or_redacted: bool,
+    pub created_at_rfc3339: String,
+    pub target_dir: PathBuf,
+    pub target_filename: String,
+    pub max_long_edge_px: Option<u32>,
+    pub clipboard_opts: ClipboardWriteOpts,
+    pub should_write_clipboard: ClipboardWritePolicy,
+    pub acquire_ms: f64,
+    pub tonemap_ms: f64,
+    pub stitch_ms: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +119,7 @@ pub struct AppCoordinator<C, B, S> {
     pub active_capture: Option<ActiveCaptureOutcome>,
     pub active_editor: Option<ActiveEditorSession>,
     recent_errors: VecDeque<String>,
+    last_timings: Option<PipelineTimings>,
 }
 
 impl<C, B, S> AppCoordinator<C, B, S>
@@ -109,7 +138,16 @@ where
             active_capture: None,
             active_editor: None,
             recent_errors: VecDeque::with_capacity(MAX_RECENT_ERRORS),
+            last_timings: None,
         }
+    }
+
+    pub fn record_timings(&mut self, timings: PipelineTimings) {
+        self.last_timings = Some(timings);
+    }
+
+    pub fn last_timings(&self) -> Option<&PipelineTimings> {
+        self.last_timings.as_ref()
     }
 
     pub fn recent_errors_slice(&self) -> Vec<String> {
@@ -224,21 +262,189 @@ where
         Ok(())
     }
 
-    pub fn finalize_fullscreen(
+    pub fn start_private_deferred_from_buffer(&mut self, base_buf: Arc<RgbaBuffer>) -> CaptureId {
+        let capture_id = CaptureId::new_v7();
+        self.dispatch(StateEvent::SelectionConfirmed {
+            capture_id,
+            force_private_deferred: true,
+        });
+
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let created_at_rfc3339 = now
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+
+        self.active_editor = Some(ActiveEditorSession {
+            document: Document::new(capture_id, base_buf),
+            commands: CommandStack::new(),
+            private_deferred: true,
+            has_burned_redactions: false,
+            public_path: None,
+            created_at_rfc3339,
+        });
+        capture_id
+    }
+
+    pub fn prepare_initial_capture_export_job(
         &mut self,
-        snap: &DesktopSnapshot,
-    ) -> Result<ActiveCaptureOutcome, CoreError> {
+        capture_id: CaptureId,
+        base_buf: Arc<RgbaBuffer>,
+        acquire_ms: f64,
+        tonemap_ms: f64,
+        stitch_ms: f64,
+    ) -> PreparedExportJob {
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let created_at_rfc3339 = now
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
+        let target_filename =
+            next_capture_filename(now, |name| self.config.output_dir.join(name).exists());
+
+        PreparedExportJob {
+            capture_id,
+            revision_id: 0,
+            trigger: ExportTrigger::InitialCapture,
+            document: Document::new(capture_id, base_buf),
+            has_burned_redactions: false,
+            was_private_or_redacted: false,
+            created_at_rfc3339,
+            target_dir: self.config.output_dir.clone(),
+            target_filename,
+            max_long_edge_px: self.config.export.max_long_edge_px,
+            clipboard_opts: ClipboardWriteOpts::default(),
+            should_write_clipboard: ClipboardWritePolicy::Always,
+            acquire_ms,
+            tonemap_ms,
+            stitch_ms,
+        }
+    }
+
+    pub fn prepare_editor_export_job(
+        &mut self,
+        trigger: ExportTrigger,
+        revision_id: u64,
+    ) -> Option<PreparedExportJob> {
+        let session = self.active_editor.as_mut()?;
+
+        if session.private_deferred && !trigger.is_explicit() {
+            return None;
+        }
+        if session.document.has_pending_redactions() && !trigger.is_explicit() {
+            return None;
+        }
+        if !trigger.is_explicit() && !session.commands.is_dirty() && session.public_path.is_some() {
+            return None;
+        }
+
+        let was_private_or_redacted = session.private_deferred
+            || session.has_burned_redactions
+            || session.document.has_pending_redactions();
+
+        if !session.document.redactions.is_empty() {
+            let burned =
+                burn_redactions(&session.document.base_image, &session.document.redactions);
+            session.document.base_image = Arc::new(burned);
+            session.document.redactions.clear();
+            session.commands.clear_redaction_history_on_burn();
+            session.has_burned_redactions = true;
+        }
+        session.private_deferred = false;
+
+        let capture_id = session.document.capture_id;
+        let has_burned_redactions = session.has_burned_redactions;
+        let document = session.document.clone();
+        let created_at_rfc3339 = session.created_at_rfc3339.clone();
+        let existing_public_path = session.public_path.clone();
+        session.commands.mark_saved();
+
+        let (target_dir, target_filename) =
+            self.resolve_target_dir_and_name(existing_public_path.as_ref());
+
+        let clipboard_opts = ClipboardWriteOpts {
+            exclude_from_history: trigger == ExportTrigger::WindowDeactivated
+                || was_private_or_redacted,
+            exclude_from_cloud: trigger == ExportTrigger::WindowDeactivated
+                || was_private_or_redacted,
+        };
+
+        let should_write_clipboard = if matches!(
+            trigger,
+            ExportTrigger::ExplicitCopyImage | ExportTrigger::ExplicitConfirmPrivate
+        ) {
+            ClipboardWritePolicy::Always
+        } else if matches!(
+            trigger,
+            ExportTrigger::WindowDeactivated | ExportTrigger::WindowClosing
+        ) && self.state.clipboard_mode == ClipboardMode::Image
+        {
+            ClipboardWritePolicy::IfOwner {
+                expected_seq: self.state.last_clipboard_seq,
+            }
+        } else {
+            ClipboardWritePolicy::Never
+        };
+
+        Some(PreparedExportJob {
+            capture_id,
+            revision_id,
+            trigger,
+            document,
+            has_burned_redactions,
+            was_private_or_redacted,
+            created_at_rfc3339,
+            target_dir,
+            target_filename,
+            max_long_edge_px: self.config.export.max_long_edge_px,
+            clipboard_opts,
+            should_write_clipboard,
+            acquire_ms: 0.0,
+            tonemap_ms: 0.0,
+            stitch_ms: 0.0,
+        })
+    }
+
+    fn resolve_target_dir_and_name(
+        &self,
+        existing_public_path: Option<&PathBuf>,
+    ) -> (PathBuf, String) {
+        match existing_public_path {
+            Some(prev) => {
+                let dir = prev
+                    .parent()
+                    .filter(|p| p.exists())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.config.output_dir.clone());
+                let name = prev
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let now = OffsetDateTime::now_local()
+                            .unwrap_or_else(|_| OffsetDateTime::now_utc());
+                        next_capture_filename(now, |n| self.config.output_dir.join(n).exists())
+                    });
+                (dir, name)
+            }
+            None => {
+                let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+                let name = next_capture_filename(now, |n| self.config.output_dir.join(n).exists());
+                (self.config.output_dir.clone(), name)
+            }
+        }
+    }
+
+    pub fn build_fullscreen_stitch_plan(snap: &DesktopSnapshot) -> Result<StitchPlan, CoreError> {
         let primary = snap
             .monitors
             .first()
             .ok_or_else(|| CoreError::CaptureUnsupported("no monitors in snapshot".into()))?;
-        let plan = if snap.monitors.len() == 1 {
+        if snap.monitors.len() == 1 {
             let mut rect = primary.rect_px;
             rect.left = 0;
             rect.top = 0;
             rect.right = primary.rect_px.width();
             rect.bottom = primary.rect_px.height();
-            StitchPlan {
+            Ok(StitchPlan {
                 target_width_px: rect.width() as u32,
                 target_height_px: rect.height() as u32,
                 ref_dpi: primary.dpi_scale(),
@@ -249,7 +455,7 @@ where
                     src_dpi: primary.dpi_scale(),
                     needs_resample: false,
                 }],
-            }
+            })
         } else {
             let layout = snip_core::geometry::build_logical_layout(&snap.monitors);
             let left = layout
@@ -277,9 +483,15 @@ where
             snip_core::geometry::plan_stitch(full_dip, primary.dpi_scale(), &snap.monitors)
                 .ok_or_else(|| {
                     CoreError::CaptureUnsupported("failed fullscreen stitch plan".into())
-                })?
-        };
+                })
+        }
+    }
 
+    pub fn finalize_fullscreen(
+        &mut self,
+        snap: &DesktopSnapshot,
+    ) -> Result<ActiveCaptureOutcome, CoreError> {
+        let plan = Self::build_fullscreen_stitch_plan(snap)?;
         self.finalize_stitch_plan(snap, &plan)
     }
 
@@ -289,12 +501,22 @@ where
         plan: &StitchPlan,
     ) -> Result<ActiveCaptureOutcome, CoreError> {
         let capture_id = CaptureId::new_v7();
+        let span = tracing::info_span!("capture_pipeline", capture_id = %capture_id.0);
+        let _entered = span.enter();
+
         self.dispatch(StateEvent::SelectionConfirmed {
             capture_id,
             force_private_deferred: false,
         });
 
+        let acquire_ms: f64 = snap.frames.iter().map(|f| f.acquire_ms).sum();
+        let tonemap_ms: f64 = snap.frames.iter().map(|f| f.tonemap_ms).sum();
+
+        let t_stitch = Instant::now();
         let base_buf: Arc<RgbaBuffer> = self.capture.stitch_crop(snap, plan)?;
+        let stitch_ms = t_stitch.elapsed().as_secs_f64() * 1000.0;
+
+        let t_encode = Instant::now();
         let public_buf =
             resize_max_long_edge(None, &base_buf, self.config.export.max_long_edge_px)?;
 
@@ -308,8 +530,10 @@ where
         let dibv5 = encode_dibv5(&public_buf);
         let thumb = generate_thumbnail(None, &base_buf)?;
         let thumb_png = encode_png(&thumb)?;
+        let encode_ms = t_encode.elapsed().as_secs_f64() * 1000.0;
 
         // 1. Publish image to Win32 clipboard first; disk failure must never block clipboard
+        let t_cb = Instant::now();
         let mut clipboard_error = None;
         match self
             .clipboard
@@ -324,8 +548,10 @@ where
                 clipboard_error = Some(msg);
             }
         }
+        let clipboard_ms = t_cb.elapsed().as_secs_f64() * 1000.0;
 
         // 2. Atomic write to output_dir and history
+        let t_disk = Instant::now();
         let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
         let created_at_rfc3339 = now
             .format(&Rfc3339)
@@ -372,6 +598,27 @@ where
                 disk_error = Some(msg);
             }
         }
+        let disk_ms = t_disk.elapsed().as_secs_f64() * 1000.0;
+
+        tracing::info!(
+            acquire_ms = format_args!("{acquire_ms:.2}"),
+            tonemap_ms = format_args!("{tonemap_ms:.2}"),
+            stitch_ms = format_args!("{stitch_ms:.2}"),
+            encode_ms = format_args!("{encode_ms:.2}"),
+            clipboard_ms = format_args!("{clipboard_ms:.2}"),
+            disk_ms = format_args!("{disk_ms:.2}"),
+            "capture pipeline completed"
+        );
+        self.record_timings(PipelineTimings {
+            capture_id: Some(capture_id.0.to_string()),
+            acquire_ms,
+            tonemap_ms,
+            stitch_ms,
+            encode_ms,
+            disk_ms,
+            clipboard_ms,
+            gpu_backend: "sync".to_string(),
+        });
 
         let status_label = match (&clipboard_error, &disk_error) {
             (None, None) => "Imagen copiada".to_string(),
@@ -432,6 +679,11 @@ where
         }
         session.private_deferred = false;
 
+        let capture_id = session.document.capture_id;
+        let span = tracing::info_span!("capture_pipeline", capture_id = %capture_id.0);
+        let _entered = span.enter();
+
+        let t_encode = Instant::now();
         let composed = rasterize_document_warp(&session.document)?;
         let public_buf =
             resize_max_long_edge(None, &composed, self.config.export.max_long_edge_px)?;
@@ -441,8 +693,8 @@ where
         let base_png = encode_png(&session.document.base_image)?;
         let thumb = generate_thumbnail(None, &session.document.base_image)?;
         let thumb_png = encode_png(&thumb)?;
+        let encode_ms = t_encode.elapsed().as_secs_f64() * 1000.0;
 
-        let capture_id = session.document.capture_id;
         let has_burned_redactions = session.has_burned_redactions;
         let crop_rect = session.document.crop_rect;
         let annotations = session.document.annotations.clone();
@@ -459,6 +711,7 @@ where
                 || was_private_or_redacted,
         };
 
+        let t_cb = Instant::now();
         if matches!(
             trigger,
             ExportTrigger::ExplicitCopyImage | ExportTrigger::ExplicitConfirmPrivate
@@ -490,32 +743,12 @@ where
                 }
             }
         }
+        let clipboard_ms = t_cb.elapsed().as_secs_f64() * 1000.0;
 
         // Persist updated PNG + sanitized history entry
-        let (target_dir, target_name) = match existing_public_path {
-            Some(ref prev) => {
-                let dir = prev
-                    .parent()
-                    .filter(|p| p.exists())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.config.output_dir.clone());
-                let name = prev
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        let now = OffsetDateTime::now_local()
-                            .unwrap_or_else(|_| OffsetDateTime::now_utc());
-                        next_capture_filename(now, |n| self.config.output_dir.join(n).exists())
-                    });
-                (dir, name)
-            }
-            None => {
-                let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-                let name = next_capture_filename(now, |n| self.config.output_dir.join(n).exists());
-                (self.config.output_dir.clone(), name)
-            }
-        };
+        let t_disk = Instant::now();
+        let (target_dir, target_name) =
+            self.resolve_target_dir_and_name(existing_public_path.as_ref());
 
         let mut saved_public_path = None;
         match self
@@ -550,6 +783,24 @@ where
                 self.push_error(format!("editor save_public_png: {err}"));
             }
         }
+        let disk_ms = t_disk.elapsed().as_secs_f64() * 1000.0;
+
+        tracing::info!(
+            encode_ms = format_args!("{encode_ms:.2}"),
+            clipboard_ms = format_args!("{clipboard_ms:.2}"),
+            disk_ms = format_args!("{disk_ms:.2}"),
+            "editor export pipeline completed"
+        );
+        self.record_timings(PipelineTimings {
+            capture_id: Some(capture_id.0.to_string()),
+            acquire_ms: 0.0,
+            tonemap_ms: 0.0,
+            stitch_ms: 0.0,
+            encode_ms,
+            disk_ms,
+            clipboard_ms,
+            gpu_backend: "sync-warp".to_string(),
+        });
 
         if let Some(ref mut sess) = self.active_editor {
             if let Some(ref p) = saved_public_path {
@@ -577,6 +828,10 @@ where
 
     pub fn copy_editor_path(&mut self) -> Result<String, CoreError> {
         let _ = self.publish_editor_session(ExportTrigger::ExplicitCopyPath)?;
+        self.copy_existing_editor_path()
+    }
+
+    pub fn copy_existing_editor_path(&mut self) -> Result<String, CoreError> {
         let path = self
             .active_editor
             .as_ref()
@@ -589,6 +844,156 @@ where
         let seq = self.clipboard.write_text(&formatted)?;
         self.dispatch(StateEvent::ClipboardPathCopied { seq });
         Ok(formatted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_async_clipboard_ready(
+        &mut self,
+        capture_id: CaptureId,
+        trigger: ExportTrigger,
+        png: &[u8],
+        dibv5: &[u8],
+        opts: ClipboardWriteOpts,
+        policy: ClipboardWritePolicy,
+        width: u32,
+        height: u32,
+        thumb: RgbaBuffer,
+        base_image: Arc<RgbaBuffer>,
+        created_at_rfc3339: String,
+    ) -> (Option<String>, f64) {
+        let t_cb = Instant::now();
+        let mut clipboard_error = None;
+        match policy {
+            ClipboardWritePolicy::Always => match self.clipboard.write_image(png, dibv5, opts) {
+                Ok(seq) => self.dispatch(StateEvent::ClipboardImageUpdated { seq }),
+                Err(err) => {
+                    let msg = format!("portapapeles: {err}");
+                    self.push_error(msg.clone());
+                    clipboard_error = Some(msg);
+                }
+            },
+            ClipboardWritePolicy::IfOwner { expected_seq } => {
+                match self
+                    .clipboard
+                    .write_image_if_owner(expected_seq, png, dibv5, opts)
+                {
+                    Ok(Some(seq)) => self.dispatch(StateEvent::ClipboardImageUpdated { seq }),
+                    Ok(None) => {}
+                    Err(err) => {
+                        let msg = format!("portapapeles: {err}");
+                        self.push_error(msg.clone());
+                        clipboard_error = Some(msg);
+                    }
+                }
+            }
+            ClipboardWritePolicy::Never => {}
+        }
+        let clipboard_ms = t_cb.elapsed().as_secs_f64() * 1000.0;
+
+        if trigger == ExportTrigger::InitialCapture {
+            let status_label = if clipboard_error.is_none() {
+                "Imagen copiada".to_string()
+            } else {
+                "Guardando (portapapeles ocupado)".to_string()
+            };
+            self.active_capture = Some(ActiveCaptureOutcome {
+                capture_id,
+                width,
+                height,
+                base_image,
+                thumb,
+                public_path: None,
+                formatted_cli_path: None,
+                created_at_rfc3339,
+                status_label,
+                disk_error: None,
+                clipboard_error: clipboard_error.clone(),
+            });
+        }
+
+        (clipboard_error, clipboard_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_async_persisted(
+        &mut self,
+        capture_id: CaptureId,
+        trigger: ExportTrigger,
+        width: u32,
+        height: u32,
+        base_image: Arc<RgbaBuffer>,
+        thumb: RgbaBuffer,
+        public_path: Option<PathBuf>,
+        disk_error: Option<String>,
+        history_error: Option<String>,
+        created_at_rfc3339: String,
+        timings: PipelineTimings,
+    ) -> Option<ActiveCaptureOutcome> {
+        if let Some(ref err) = disk_error {
+            self.push_error(err.clone());
+        }
+        if let Some(err) = history_error {
+            self.push_error(err);
+        }
+
+        let formatted_cli_path = public_path
+            .as_ref()
+            .and_then(|p| format_cli_path(p, self.config.cli_path_format).ok());
+
+        if let Some(ref mut sess) = self.active_editor {
+            if sess.document.capture_id == capture_id {
+                if let Some(ref p) = public_path {
+                    sess.public_path = Some(p.clone());
+                }
+            }
+        }
+
+        self.record_timings(timings);
+
+        if let Some(ref mut cap) = self.active_capture {
+            if cap.capture_id == capture_id {
+                if let Some(ref p) = public_path {
+                    cap.public_path = Some(p.clone());
+                }
+                if formatted_cli_path.is_some() {
+                    cap.formatted_cli_path = formatted_cli_path;
+                }
+                cap.disk_error = disk_error.clone();
+                cap.width = width;
+                cap.height = height;
+                cap.thumb = thumb;
+                cap.status_label = match (&cap.clipboard_error, &cap.disk_error) {
+                    (None, None) => "Imagen copiada".to_string(),
+                    (None, Some(_)) => "Copiada (error en carpeta)".to_string(),
+                    (Some(_), None) => "Guardada (portapapeles ocupado)".to_string(),
+                    (Some(_), Some(_)) => "Error de copia y guardado".to_string(),
+                };
+                return Some(cap.clone());
+            }
+        } else if trigger == ExportTrigger::InitialCapture {
+            let status_label = if disk_error.is_none() {
+                "Guardada".to_string()
+            } else {
+                "Error al guardar".to_string()
+            };
+            let outcome = ActiveCaptureOutcome {
+                capture_id,
+                width,
+                height,
+                base_image,
+                thumb,
+                public_path,
+                formatted_cli_path,
+                created_at_rfc3339,
+                status_label,
+                disk_error,
+                clipboard_error: None,
+            };
+            self.active_capture = Some(outcome.clone());
+            return Some(outcome);
+        }
+
+        None
     }
 
     pub fn close_editor_session(&mut self) -> Result<(), CoreError> {
@@ -694,29 +1099,7 @@ where
         let thumb = generate_thumbnail(None, &doc.base_image)?;
         let thumb_png = encode_png(&thumb)?;
 
-        let (target_dir, target_name) = match existing_path {
-            Some(prev) if prev.parent().is_some_and(|d| d.exists()) => {
-                let dir = prev
-                    .parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.config.output_dir.clone());
-                let name = prev
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        let now = OffsetDateTime::now_local()
-                            .unwrap_or_else(|_| OffsetDateTime::now_utc());
-                        next_capture_filename(now, |n| self.config.output_dir.join(n).exists())
-                    });
-                (dir, name)
-            }
-            _ => {
-                let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-                let name = next_capture_filename(now, |n| self.config.output_dir.join(n).exists());
-                (self.config.output_dir.clone(), name)
-            }
-        };
+        let (target_dir, target_name) = self.resolve_target_dir_and_name(existing_path.as_ref());
 
         let saved_path = self
             .storage

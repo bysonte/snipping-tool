@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 use png::{BitDepth, ColorType, Compression, Decoder, Encoder};
 use snip_core::document::{Document, RedactionRegion, RedactionStyle, RgbaBuffer};
@@ -538,4 +539,209 @@ pub fn rasterize_document_warp(doc: &Document) -> Result<RgbaBuffer, CoreError> 
     drop(dc);
     dev.teardown();
     res
+}
+
+#[derive(Default)]
+pub struct OffscreenRenderer {
+    device: Option<RenderDevice>,
+    dc: Option<ID2D1DeviceContext>,
+    using_warp: bool,
+    last_used: Option<Instant>,
+}
+
+impl OffscreenRenderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.device.as_ref().is_some_and(RenderDevice::is_active) && self.dc.is_some()
+    }
+
+    pub fn is_using_warp(&self) -> bool {
+        self.using_warp
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        if !self.is_active() {
+            "inactive"
+        } else if self.using_warp {
+            "warp-d2d"
+        } else {
+            "gpu-d2d"
+        }
+    }
+
+    pub fn ensure_ready(&mut self) -> Result<(), CoreError> {
+        if !self.is_active() {
+            self.teardown();
+            let (dev, warp) = match RenderDevice::new_hardware() {
+                Ok(dev) => (dev, false),
+                Err(err) => {
+                    tracing::warn!("hardware D3D11/D2D init failed ({err}), using WARP fallback");
+                    (RenderDevice::new_warp()?, true)
+                }
+            };
+            let dc = match dev.create_context() {
+                Ok(dc) => dc,
+                Err(err) if !warp => {
+                    tracing::warn!("hardware D2D context failed ({err}), using WARP fallback");
+                    let warp_dev = RenderDevice::new_warp()?;
+                    let warp_dc = warp_dev.create_context()?;
+                    self.device = Some(warp_dev);
+                    self.dc = Some(warp_dc);
+                    self.using_warp = true;
+                    self.last_used = Some(Instant::now());
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+            self.device = Some(dev);
+            self.dc = Some(dc);
+            self.using_warp = warp;
+        }
+        self.last_used = Some(Instant::now());
+        Ok(())
+    }
+
+    pub fn switch_to_warp(&mut self) -> Result<(), CoreError> {
+        self.teardown();
+        let dev = RenderDevice::new_warp()?;
+        let dc = dev.create_context()?;
+        self.device = Some(dev);
+        self.dc = Some(dc);
+        self.using_warp = true;
+        self.last_used = Some(Instant::now());
+        Ok(())
+    }
+
+    pub fn rasterize_document(&mut self, doc: &Document) -> Result<RgbaBuffer, CoreError> {
+        self.ensure_ready()?;
+        let res = {
+            let dc = self
+                .dc
+                .as_ref()
+                .ok_or_else(|| CoreError::DeviceLost("missing offscreen context".into()))?;
+            let dwrite = self
+                .device
+                .as_ref()
+                .and_then(RenderDevice::dwrite)
+                .ok_or_else(|| CoreError::DeviceLost("missing IDWriteFactory".into()))?;
+            rasterize_document_offscreen(dc, dwrite, doc)
+        };
+        match res {
+            Ok(buf) => {
+                self.last_used = Some(Instant::now());
+                Ok(buf)
+            }
+            Err(CoreError::DeviceLost(msg)) if !self.using_warp => {
+                tracing::warn!("offscreen GPU rasterize failed ({msg}), retrying on WARP");
+                self.switch_to_warp()?;
+                let dc = self
+                    .dc
+                    .as_ref()
+                    .ok_or_else(|| CoreError::DeviceLost("missing WARP context".into()))?;
+                let dwrite = self
+                    .device
+                    .as_ref()
+                    .and_then(RenderDevice::dwrite)
+                    .ok_or_else(|| CoreError::DeviceLost("missing WARP IDWriteFactory".into()))?;
+                let buf = rasterize_document_offscreen(dc, dwrite, doc)?;
+                self.last_used = Some(Instant::now());
+                Ok(buf)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn resize_max_long_edge(
+        &mut self,
+        buf: &RgbaBuffer,
+        max_long_edge_px: Option<u32>,
+    ) -> Result<RgbaBuffer, CoreError> {
+        let Some(max_edge) = max_long_edge_px.filter(|&v| v > 0) else {
+            return Ok(buf.clone());
+        };
+        if buf.width.max(buf.height) <= max_edge {
+            return Ok(buf.clone());
+        }
+        if self.ensure_ready().is_err() {
+            return resize_max_long_edge(None, buf, max_long_edge_px);
+        }
+        match resize_max_long_edge(self.dc.as_ref(), buf, max_long_edge_px) {
+            Ok(out) => {
+                self.last_used = Some(Instant::now());
+                Ok(out)
+            }
+            Err(CoreError::DeviceLost(msg)) if !self.using_warp => {
+                tracing::warn!("offscreen GPU resize failed ({msg}), falling back to WARP");
+                if self.switch_to_warp().is_ok() {
+                    if let Ok(out) = resize_max_long_edge(self.dc.as_ref(), buf, max_long_edge_px) {
+                        self.last_used = Some(Instant::now());
+                        return Ok(out);
+                    }
+                }
+                resize_max_long_edge(None, buf, max_long_edge_px)
+            }
+            Err(_) => resize_max_long_edge(None, buf, max_long_edge_px),
+        }
+    }
+
+    pub fn generate_thumbnail(
+        &mut self,
+        sanitized_base: &RgbaBuffer,
+    ) -> Result<RgbaBuffer, CoreError> {
+        if sanitized_base.width <= THUMB_MAX_WIDTH_PX || sanitized_base.width == 0 {
+            return Ok(sanitized_base.clone());
+        }
+        if self.ensure_ready().is_err() {
+            return generate_thumbnail(None, sanitized_base);
+        }
+        match generate_thumbnail(self.dc.as_ref(), sanitized_base) {
+            Ok(out) => {
+                self.last_used = Some(Instant::now());
+                Ok(out)
+            }
+            Err(CoreError::DeviceLost(msg)) if !self.using_warp => {
+                tracing::warn!("offscreen GPU thumbnail failed ({msg}), falling back to WARP");
+                if self.switch_to_warp().is_ok() {
+                    if let Ok(out) = generate_thumbnail(self.dc.as_ref(), sanitized_base) {
+                        self.last_used = Some(Instant::now());
+                        return Ok(out);
+                    }
+                }
+                generate_thumbnail(None, sanitized_base)
+            }
+            Err(_) => generate_thumbnail(None, sanitized_base),
+        }
+    }
+
+    pub fn last_used(&self) -> Option<Instant> {
+        self.last_used
+    }
+
+    pub fn evict_if_idle(&mut self, ttl: Duration) -> bool {
+        if let Some(ts) = self.last_used {
+            if ts.elapsed() >= ttl && self.is_active() {
+                self.teardown();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn teardown(&mut self) {
+        self.dc = None;
+        if let Some(mut dev) = self.device.take() {
+            dev.teardown();
+        }
+        self.using_warp = false;
+        self.last_used = None;
+    }
+}
+
+impl Drop for OffscreenRenderer {
+    fn drop(&mut self) {
+        self.teardown();
+    }
 }

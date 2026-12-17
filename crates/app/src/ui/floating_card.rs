@@ -630,6 +630,21 @@ impl FloatingCardWindow {
         let _ = self.slot.borrow().render();
     }
 
+    pub fn update_outcome(
+        &self,
+        status: impl Into<String>,
+        disk_error: Option<String>,
+        has_public_path: bool,
+    ) {
+        {
+            let mut slot = self.slot.borrow_mut();
+            slot.status_label = status.into();
+            slot.disk_error = disk_error;
+            slot.has_public_path = has_public_path;
+        }
+        let _ = self.slot.borrow().render();
+    }
+
     pub fn is_hovered(&self) -> bool {
         self.slot.borrow().is_hovered
     }

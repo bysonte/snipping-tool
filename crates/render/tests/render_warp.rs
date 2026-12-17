@@ -8,7 +8,7 @@ use snip_core::geometry::PhysicalRect;
 use snip_render::device::RenderDevice;
 use snip_render::export::{
     burn_redactions, decode_png, encode_dibv5, encode_png, generate_thumbnail,
-    rasterize_document_offscreen, resize_max_long_edge, THUMB_MAX_WIDTH_PX,
+    rasterize_document_offscreen, resize_max_long_edge, OffscreenRenderer, THUMB_MAX_WIDTH_PX,
 };
 
 fn build_gradient_image(w: u32, h: u32) -> RgbaBuffer {
@@ -209,4 +209,40 @@ fn render_document_export_composes_all_annotations_and_crop() {
     // Verify step badge at cropped (170-20=150, 35-10=25) was painted (non-background)
     let badge_idx = (25 * 200 + 150) * 4;
     assert_ne!(&out1.bytes[badge_idx..badge_idx + 3], &[25, 25, 25]);
+}
+
+#[test]
+fn offscreen_renderer_rasterize_resize_and_teardown() {
+    let mut renderer = OffscreenRenderer::new();
+    assert!(!renderer.is_active());
+    assert_eq!(renderer.backend_name(), "inactive");
+
+    let base = Arc::new(build_gradient_image(800, 400));
+    let mut doc = Document::new(CaptureId::new_v7(), base);
+    doc.annotations.push(Annotation::StepBadge {
+        id: AnnotationId::new_v7(),
+        center: PointF { x: 80.0, y: 80.0 },
+        radius_px: 14.0,
+        color: ColorRgba8::new(56, 189, 248, 255),
+    });
+
+    let rendered = renderer.rasterize_document(&doc).expect("rasterize");
+    assert_eq!(rendered.width, 800);
+    assert_eq!(rendered.height, 400);
+    assert!(renderer.is_active());
+    assert_ne!(renderer.backend_name(), "inactive");
+
+    let resized = renderer
+        .resize_max_long_edge(&rendered, Some(400))
+        .expect("resize");
+    assert_eq!(resized.width, 400);
+    assert_eq!(resized.height, 200);
+
+    let thumb = renderer.generate_thumbnail(&rendered).expect("thumb");
+    assert_eq!(thumb.width, THUMB_MAX_WIDTH_PX);
+    assert_eq!(thumb.height, 160);
+
+    renderer.teardown();
+    assert!(!renderer.is_active());
+    assert_eq!(renderer.backend_name(), "inactive");
 }

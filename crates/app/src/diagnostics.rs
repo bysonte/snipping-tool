@@ -3,6 +3,18 @@ use std::fmt::Write;
 use snip_core::geometry::MonitorDescriptor;
 use snip_storage::config::PrintScreenBackup;
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PipelineTimings {
+    pub capture_id: Option<String>,
+    pub acquire_ms: f64,
+    pub tonemap_ms: f64,
+    pub stitch_ms: f64,
+    pub encode_ms: f64,
+    pub disk_ms: f64,
+    pub clipboard_ms: f64,
+    pub gpu_backend: String,
+}
+
 pub struct DiagnosticInput<'a> {
     pub app_version: &'a str,
     pub os_version: &'a str,
@@ -12,6 +24,7 @@ pub struct DiagnosticInput<'a> {
     pub live_print_screen_state: &'a PrintScreenBackup,
     pub monitors: &'a [MonitorDescriptor],
     pub recent_errors: &'a [String],
+    pub last_timings: Option<&'a PipelineTimings>,
 }
 
 pub fn build_diagnostic_report(input: &DiagnosticInput<'_>) -> String {
@@ -49,6 +62,21 @@ pub fn build_diagnostic_report(input: &DiagnosticInput<'_>) -> String {
     let _ = writeln!(out, "recent_errors ({}):", input.recent_errors.len());
     for err in input.recent_errors {
         let _ = writeln!(out, "  * {}", sanitize_user_paths(err));
+    }
+
+    if let Some(t) = input.last_timings {
+        let _ = writeln!(
+            out,
+            "last_capture_timings: id={} acquire_ms={:.2} tonemap_ms={:.2} stitch_ms={:.2} encode_ms={:.2} disk_ms={:.2} clipboard_ms={:.2} backend={}",
+            t.capture_id.as_deref().unwrap_or("none"),
+            t.acquire_ms,
+            t.tonemap_ms,
+            t.stitch_ms,
+            t.encode_ms,
+            t.disk_ms,
+            t.clipboard_ms,
+            if t.gpu_backend.is_empty() { "unknown" } else { &t.gpu_backend }
+        );
     }
 
     sanitize_user_paths(&out)
