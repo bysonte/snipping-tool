@@ -31,6 +31,7 @@ use snip_core::ports::{
     CapturePort, ClipboardPort, CoreError, DesktopSnapshot, ExternalFileStatus,
 };
 use snip_core::state::{CaptureMode, CapturePrivacy, StateEvent};
+use snip_platform_win::autostart::{is_autostart_enabled, set_autostart_enabled};
 use snip_platform_win::capture_dxgi::AdapterPool;
 use snip_platform_win::clipboard::Win32Clipboard;
 use snip_platform_win::dragdrop::{start_file_drag, DragDropOutcome};
@@ -229,7 +230,8 @@ fn main() -> ExitCode {
     let _ = paths.ensure_internal_dirs();
 
     if std::env::args().any(|a| a == "--restore-print-screen") {
-        return handle_restore_print_screen_cli(&paths);
+        let silent = std::env::args().any(|a| a == "--silent" || a == "--quiet");
+        return handle_restore_print_screen_cli(&paths, silent);
     }
 
     let _instance_guard = match SingleInstanceGuard::acquire() {
@@ -284,10 +286,13 @@ fn main() -> ExitCode {
         }
     };
 
+    let autostart_enabled = is_autostart_enabled().unwrap_or(false);
     let tray = match TrayController::create_with_wake(
         config.capture_print_screen,
+        autostart_enabled,
         config.cli_path_format,
         config.redaction_style,
+        config.export.max_long_edge_px,
         Some((host.hwnd, WM_APP_TRAY_WAKE)),
     ) {
         Ok(t) => t,
@@ -640,17 +645,25 @@ fn run_event_loop(
                 TrayCommand::TogglePrintScreen => {
                     handle_toggle_print_screen(host.hwnd, paths, tray, hotkeys, coord);
                 }
+                TrayCommand::ToggleAutostart => {
+                    let current = is_autostart_enabled().unwrap_or(false);
+                    if let Err(e) = set_autostart_enabled(!current) {
+                        info_dialog(
+                            Some(host.hwnd),
+                            "Iniciar con Windows",
+                            &format!("No se pudo actualizar HKCU\\...\\Run: {e}"),
+                            true,
+                        );
+                    }
+                    sync_tray_checks(tray, &coord.config);
+                }
                 TrayCommand::SetRedactionSolid => {
                     coord.config.redaction_style = RedactionPreset::Solid;
                     let _ = coord.config.save(paths);
                     if let Some(ref ed) = active_editor {
                         ed.set_redaction_preset(RedactionPreset::Solid);
                     }
-                    tray.sync_checks(
-                        coord.config.capture_print_screen,
-                        coord.config.cli_path_format,
-                        coord.config.redaction_style,
-                    );
+                    sync_tray_checks(tray, &coord.config);
                 }
                 TrayCommand::SetRedactionMosaic => {
                     coord.config.redaction_style = RedactionPreset::Mosaic;
@@ -658,29 +671,22 @@ fn run_event_loop(
                     if let Some(ref ed) = active_editor {
                         ed.set_redaction_preset(RedactionPreset::Mosaic);
                     }
-                    tray.sync_checks(
-                        coord.config.capture_print_screen,
-                        coord.config.cli_path_format,
-                        coord.config.redaction_style,
-                    );
+                    sync_tray_checks(tray, &coord.config);
                 }
                 TrayCommand::SetPathWindows => {
                     coord.config.cli_path_format = PathProfile::Windows;
                     let _ = coord.config.save(paths);
-                    tray.sync_checks(
-                        coord.config.capture_print_screen,
-                        coord.config.cli_path_format,
-                        coord.config.redaction_style,
-                    );
+                    sync_tray_checks(tray, &coord.config);
                 }
                 TrayCommand::SetPathWsl => {
                     coord.config.cli_path_format = PathProfile::Wsl;
                     let _ = coord.config.save(paths);
-                    tray.sync_checks(
-                        coord.config.capture_print_screen,
-                        coord.config.cli_path_format,
-                        coord.config.redaction_style,
-                    );
+                    sync_tray_checks(tray, &coord.config);
+                }
+                TrayCommand::SetMaxEdge(px) => {
+                    coord.config.export.max_long_edge_px = px;
+                    let _ = coord.config.save(paths);
+                    sync_tray_checks(tray, &coord.config);
                 }
                 TrayCommand::OpenConfig => {
                     let _ = coord.config.save(paths);
@@ -1197,11 +1203,7 @@ fn run_event_loop(
                     EditorEvent::RedactionPresetChanged(preset) => {
                         coord.config.redaction_style = preset;
                         let _ = coord.config.save(paths);
-                        tray.sync_checks(
-                            coord.config.capture_print_screen,
-                            coord.config.cli_path_format,
-                            coord.config.redaction_style,
-                        );
+                        sync_tray_checks(tray, &coord.config);
                     }
                     EditorEvent::DragFile => {
                         if let (Some(ref ed), Some(ref mut sess)) =
@@ -1833,6 +1835,17 @@ fn run_event_loop(
     }
 }
 
+fn sync_tray_checks(tray: &TrayController, cfg: &AppConfig) {
+    let autostart = is_autostart_enabled().unwrap_or(false);
+    tray.sync_checks(
+        cfg.capture_print_screen,
+        autostart,
+        cfg.cli_path_format,
+        cfg.redaction_style,
+        cfg.export.max_long_edge_px,
+    );
+}
+
 fn schedule_card_timeout(hwnd: HWND, ms: u32) {
     unsafe {
         let _ = SetTimer(hwnd, CARD_HIDE_TIMER_ID, ms.max(500), None);
@@ -1865,11 +1878,7 @@ fn handle_toggle_print_screen(
         coord.config.capture_print_screen = false;
         coord.config.print_screen_backup = PrintScreenBackup::NotSet;
         let _ = coord.config.save(paths);
-        tray.sync_checks(
-            false,
-            coord.config.cli_path_format,
-            coord.config.redaction_style,
-        );
+        sync_tray_checks(tray, &coord.config);
         return;
     }
 
@@ -1898,11 +1907,7 @@ fn handle_toggle_print_screen(
             coord.config.print_screen_backup = backup;
             coord.config.capture_print_screen = true;
             let _ = coord.config.save(paths);
-            tray.sync_checks(
-                true,
-                coord.config.cli_path_format,
-                coord.config.redaction_style,
-            );
+            sync_tray_checks(tray, &coord.config);
         }
         Err(err) => {
             let _ = restore_native_print_screen(&backup);
@@ -1921,30 +1926,35 @@ fn handle_toggle_print_screen(
     }
 }
 
-fn handle_restore_print_screen_cli(paths: &AppPaths) -> ExitCode {
+fn handle_restore_print_screen_cli(paths: &AppPaths, silent: bool) -> ExitCode {
     let mut cfg = AppConfig::load_or_create(paths).unwrap_or_default();
     let res = restore_native_print_screen(&cfg.print_screen_backup);
+    let _ = set_autostart_enabled(false);
     cfg.capture_print_screen = false;
     cfg.print_screen_backup = PrintScreenBackup::NotSet;
     let _ = cfg.save(paths);
 
     match res {
         Ok(()) => {
-            info_dialog(
-                None,
-                "Print Screen restaurado",
-                "Se restauró el ajuste original de la tecla Print Screen en HKCU.",
-                false,
-            );
+            if !silent {
+                info_dialog(
+                    None,
+                    "Print Screen restaurado",
+                    "Se restauró el ajuste original de la tecla Print Screen en HKCU.",
+                    false,
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
-            info_dialog(
-                None,
-                "Error al restaurar Print Screen",
-                &format!("No se pudo restaurar el valor del registro: {e}"),
-                true,
-            );
+            if !silent {
+                info_dialog(
+                    None,
+                    "Error al restaurar Print Screen",
+                    &format!("No se pudo restaurar el valor del registro: {e}"),
+                    true,
+                );
+            }
             ExitCode::from(1)
         }
     }

@@ -5,6 +5,7 @@ use snip_core::geometry::{
     plan_stitch, DpiScale, LogicalPoint, LogicalRect, MonitorDescriptor, MonitorId, PhysicalRect,
 };
 use snip_core::ports::{ClipboardPort, ClipboardWriteOpts, MonitorFrame};
+use snip_platform_win::autostart::{is_autostart_enabled_in, set_autostart_enabled_in};
 use snip_platform_win::capture_dxgi::AdapterBundle;
 use snip_platform_win::clipboard::{read_clipboard_snapshot_for_test, Win32Clipboard};
 use snip_platform_win::hdr::{stitch_plan_gpu, tonemap_fp16_buffer};
@@ -183,6 +184,22 @@ fn registry_print_screen_backup_and_restore_roundtrip() {
     // Also sanity check hotkey parser
     assert!(parse_hotkey("Ctrl+Shift+S").is_ok());
     assert!(parse_hotkey("PrintScreen").is_ok());
+}
+
+#[test]
+fn autostart_registry_roundtrip() {
+    let subkey = format!(
+        r"Software\SnippingToolRust_TestAutostart_{}",
+        std::process::id()
+    );
+    let val_name = "SnippingToolRust";
+    let exe_path = std::path::Path::new(r"C:\Program Files\SnippingToolRust\snipping-tool.exe");
+
+    assert!(!is_autostart_enabled_in(&subkey, val_name).unwrap());
+    set_autostart_enabled_in(&subkey, val_name, exe_path, true).unwrap();
+    assert!(is_autostart_enabled_in(&subkey, val_name).unwrap());
+    set_autostart_enabled_in(&subkey, val_name, exe_path, false).unwrap();
+    assert!(!is_autostart_enabled_in(&subkey, val_name).unwrap());
 }
 
 #[test]

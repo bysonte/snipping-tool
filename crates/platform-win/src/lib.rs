@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod capture_dxgi;
 pub mod clipboard;
 pub mod dragdrop;

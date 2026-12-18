@@ -65,10 +65,12 @@ pub enum TrayCommand {
     PickOutputDir,
     OpenOutputDir,
     TogglePrintScreen,
+    ToggleAutostart,
     SetRedactionSolid,
     SetRedactionMosaic,
     SetPathWindows,
     SetPathWsl,
+    SetMaxEdge(Option<u32>),
     OpenConfig,
     CopyDiagnostics,
     Exit,
@@ -77,10 +79,15 @@ pub enum TrayCommand {
 pub struct TrayController {
     _tray: TrayIcon,
     print_screen_item: CheckMenuItem,
+    autostart_item: CheckMenuItem,
     redact_solid_item: CheckMenuItem,
     redact_mosaic_item: CheckMenuItem,
     path_win_item: CheckMenuItem,
     path_wsl_item: CheckMenuItem,
+    max_edge_orig_item: CheckMenuItem,
+    max_edge_2048_item: CheckMenuItem,
+    max_edge_1568_item: CheckMenuItem,
+    max_edge_1280_item: CheckMenuItem,
     ids: Vec<(MenuId, TrayCommand)>,
     menu_queue: Option<Arc<Mutex<VecDeque<MenuEvent>>>>,
 }
@@ -88,16 +95,27 @@ pub struct TrayController {
 impl TrayController {
     pub fn create(
         capture_print_screen: bool,
+        autostart_enabled: bool,
         path_profile: PathProfile,
         redaction_preset: RedactionPreset,
+        max_long_edge_px: Option<u32>,
     ) -> Result<Self, CoreError> {
-        Self::create_with_wake(capture_print_screen, path_profile, redaction_preset, None)
+        Self::create_with_wake(
+            capture_print_screen,
+            autostart_enabled,
+            path_profile,
+            redaction_preset,
+            max_long_edge_px,
+            None,
+        )
     }
 
     pub fn create_with_wake(
         capture_print_screen: bool,
+        autostart_enabled: bool,
         path_profile: PathProfile,
         redaction_preset: RedactionPreset,
+        max_long_edge_px: Option<u32>,
         wake_target: Option<(HWND, u32)>,
     ) -> Result<Self, CoreError> {
         let menu = Menu::new();
@@ -127,6 +145,8 @@ impl TrayController {
             capture_print_screen,
             None,
         );
+        let autostart_item =
+            CheckMenuItem::new("Iniciar con Windows", true, autostart_enabled, None);
         let redact_solid_item = CheckMenuItem::new(
             "Censura: Bloque sólido",
             true,
@@ -151,6 +171,39 @@ impl TrayController {
             path_profile == PathProfile::Wsl,
             None,
         );
+
+        let edge_menu = Submenu::new("Resolución de exportación (LLM)", true);
+        let max_edge_orig_item =
+            CheckMenuItem::new("Original (100%)", true, max_long_edge_px.is_none(), None);
+        let max_edge_2048_item = CheckMenuItem::new(
+            "2048 px (alta nitidez)",
+            true,
+            max_long_edge_px == Some(2048),
+            None,
+        );
+        let max_edge_1568_item = CheckMenuItem::new(
+            "1568 px (Claude / GPT óptimo)",
+            true,
+            max_long_edge_px == Some(1568),
+            None,
+        );
+        let max_edge_1280_item = CheckMenuItem::new(
+            "1280 px (rápido / bajo peso)",
+            true,
+            max_long_edge_px == Some(1280),
+            None,
+        );
+        edge_menu
+            .append_items(&[
+                &max_edge_orig_item,
+                &max_edge_2048_item,
+                &max_edge_1568_item,
+                &max_edge_1280_item,
+            ])
+            .map_err(|e| {
+                CoreError::CaptureUnsupported(format!("edge submenu append failed: {e}"))
+            })?;
+
         let open_cfg = MenuItem::new("Abrir config.toml", true, None);
         let copy_diag = MenuItem::new("Copiar diagnóstico", true, None);
         let exit = MenuItem::new("Salir", true, None);
@@ -167,10 +220,12 @@ impl TrayController {
             &pick_dir,
             &open_dir,
             &print_screen_item,
+            &autostart_item,
             &redact_solid_item,
             &redact_mosaic_item,
             &path_win_item,
             &path_wsl_item,
+            &edge_menu,
             &PredefinedMenuItem::separator(),
             &open_cfg,
             &copy_diag,
@@ -224,6 +279,7 @@ impl TrayController {
                 print_screen_item.id().clone(),
                 TrayCommand::TogglePrintScreen,
             ),
+            (autostart_item.id().clone(), TrayCommand::ToggleAutostart),
             (
                 redact_solid_item.id().clone(),
                 TrayCommand::SetRedactionSolid,
@@ -234,6 +290,22 @@ impl TrayController {
             ),
             (path_win_item.id().clone(), TrayCommand::SetPathWindows),
             (path_wsl_item.id().clone(), TrayCommand::SetPathWsl),
+            (
+                max_edge_orig_item.id().clone(),
+                TrayCommand::SetMaxEdge(None),
+            ),
+            (
+                max_edge_2048_item.id().clone(),
+                TrayCommand::SetMaxEdge(Some(2048)),
+            ),
+            (
+                max_edge_1568_item.id().clone(),
+                TrayCommand::SetMaxEdge(Some(1568)),
+            ),
+            (
+                max_edge_1280_item.id().clone(),
+                TrayCommand::SetMaxEdge(Some(1280)),
+            ),
             (open_cfg.id().clone(), TrayCommand::OpenConfig),
             (copy_diag.id().clone(), TrayCommand::CopyDiagnostics),
             (exit.id().clone(), TrayCommand::Exit),
@@ -242,10 +314,15 @@ impl TrayController {
         Ok(Self {
             _tray: tray,
             print_screen_item,
+            autostart_item,
             redact_solid_item,
             redact_mosaic_item,
             path_win_item,
             path_wsl_item,
+            max_edge_orig_item,
+            max_edge_2048_item,
+            max_edge_1568_item,
+            max_edge_1280_item,
             ids,
             menu_queue,
         })
@@ -266,10 +343,13 @@ impl TrayController {
     pub fn sync_checks(
         &self,
         capture_print_screen: bool,
+        autostart_enabled: bool,
         path_profile: PathProfile,
         redaction_preset: RedactionPreset,
+        max_long_edge_px: Option<u32>,
     ) {
         self.print_screen_item.set_checked(capture_print_screen);
+        self.autostart_item.set_checked(autostart_enabled);
         self.redact_solid_item
             .set_checked(redaction_preset == RedactionPreset::Solid);
         self.redact_mosaic_item
@@ -278,6 +358,14 @@ impl TrayController {
             .set_checked(path_profile == PathProfile::Windows);
         self.path_wsl_item
             .set_checked(path_profile == PathProfile::Wsl);
+        self.max_edge_orig_item
+            .set_checked(max_long_edge_px.is_none());
+        self.max_edge_2048_item
+            .set_checked(max_long_edge_px == Some(2048));
+        self.max_edge_1568_item
+            .set_checked(max_long_edge_px == Some(1568));
+        self.max_edge_1280_item
+            .set_checked(max_long_edge_px == Some(1280));
     }
 }
 
