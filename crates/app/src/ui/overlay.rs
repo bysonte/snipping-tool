@@ -162,11 +162,36 @@ impl SharedOverlayState {
         self.layouts.first().map(|l| l.dpi).unwrap_or_default()
     }
 
-    fn render_all(&self) {
-        let highlight = self.current_highlight();
-        for slot in &self.slots {
-            let _ = slot.borrow().render(highlight.as_ref());
+    fn refresh_hovered_window_at_cursor(&mut self) {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
         }
+        self.hovered_window_idx = self.hovered_window_idx_at_px(pt.x, pt.y);
+    }
+
+    fn hovered_window_idx_at_px(&self, x_px: i32, y_px: i32) -> Option<usize> {
+        hit_test_window_with_bounds(
+            &self.capturable_windows,
+            x_px,
+            y_px,
+            self.include_window_borders,
+        )
+        .and_then(|w| {
+            self.capturable_windows
+                .iter()
+                .position(|c| c.hwnd_raw == w.hwnd_raw)
+        })
+    }
+}
+
+fn render_all_shared(shared: &Rc<RefCell<SharedOverlayState>>) {
+    let (highlight, slots) = {
+        let st = shared.borrow();
+        (st.current_highlight(), st.slots.clone())
+    };
+    for slot in slots {
+        let _ = slot.borrow().render(highlight.as_ref());
     }
 }
 
@@ -249,74 +274,82 @@ struct ToolbarLayout {
     buttons: Vec<(ToolbarButtonId, D2D_RECT_F)>,
 }
 
+fn compute_toolbar_layout(width_px: u32, dpi: u32, is_win_mode: bool) -> ToolbarLayout {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let width_dip = width_px as f32 / scale;
+    let extra_w = if is_win_mode { 122.0 } else { 0.0 };
+    let bar_w = 508.0f32 + extra_w;
+    let bar_h = 46.0f32;
+    let left = ((width_dip - bar_w) * 0.5).max(12.0);
+    let top = 20.0f32;
+    let btn_t = top + 6.0;
+    let btn_b = top + bar_h - 6.0;
+
+    let bar = D2D_RECT_F {
+        left,
+        top,
+        right: left + bar_w,
+        bottom: top + bar_h,
+    };
+
+    let mut x = left + 8.0;
+    let mut buttons = Vec::with_capacity(6);
+    let add = |buttons: &mut Vec<(ToolbarButtonId, D2D_RECT_F)>,
+               x: &mut f32,
+               id: ToolbarButtonId,
+               w: f32| {
+        buttons.push((
+            id,
+            D2D_RECT_F {
+                left: *x,
+                top: btn_t,
+                right: *x + w,
+                bottom: btn_b,
+            },
+        ));
+        *x += w + 4.0;
+    };
+
+    add(&mut buttons, &mut x, ToolbarButtonId::RectMode, 110.0);
+    add(&mut buttons, &mut x, ToolbarButtonId::WindowMode, 96.0);
+    add(&mut buttons, &mut x, ToolbarButtonId::Fullscreen, 100.0);
+
+    let div1_x = x + 3.0;
+    x += 11.0;
+
+    if is_win_mode {
+        add(&mut buttons, &mut x, ToolbarButtonId::WindowBorders, 118.0);
+    }
+    add(&mut buttons, &mut x, ToolbarButtonId::Timer3s, 68.0);
+
+    let div2_x = x + 3.0;
+    x += 11.0;
+
+    add(&mut buttons, &mut x, ToolbarButtonId::Cancel, 34.0);
+
+    ToolbarLayout {
+        bar,
+        div1_x,
+        div2_x,
+        buttons,
+    }
+}
+
 impl MonitorOverlaySlot {
-    fn toolbar_layout(&self) -> ToolbarLayout {
-        let scale = self.dpi.max(96) as f32 / 96.0;
-        let width_dip = self.width_px as f32 / scale;
-        let is_win_mode = self.shared.borrow().mode == CaptureMode::Window;
-        let extra_w = if is_win_mode { 122.0 } else { 0.0 };
-        let bar_w = 508.0f32 + extra_w;
-        let bar_h = 46.0f32;
-        let left = ((width_dip - bar_w) * 0.5).max(12.0);
-        let top = 20.0f32;
-        let btn_t = top + 6.0;
-        let btn_b = top + bar_h - 6.0;
-
-        let bar = D2D_RECT_F {
-            left,
-            top,
-            right: left + bar_w,
-            bottom: top + bar_h,
-        };
-
-        let mut x = left + 8.0;
-        let mut buttons = Vec::with_capacity(6);
-        let add = |buttons: &mut Vec<(ToolbarButtonId, D2D_RECT_F)>,
-                   x: &mut f32,
-                   id: ToolbarButtonId,
-                   w: f32| {
-            buttons.push((
-                id,
-                D2D_RECT_F {
-                    left: *x,
-                    top: btn_t,
-                    right: *x + w,
-                    bottom: btn_b,
-                },
-            ));
-            *x += w + 4.0;
-        };
-
-        add(&mut buttons, &mut x, ToolbarButtonId::RectMode, 110.0);
-        add(&mut buttons, &mut x, ToolbarButtonId::WindowMode, 96.0);
-        add(&mut buttons, &mut x, ToolbarButtonId::Fullscreen, 100.0);
-
-        let div1_x = x + 3.0;
-        x += 11.0;
-
-        if is_win_mode {
-            add(&mut buttons, &mut x, ToolbarButtonId::WindowBorders, 118.0);
-        }
-        add(&mut buttons, &mut x, ToolbarButtonId::Timer3s, 68.0);
-
-        let div2_x = x + 3.0;
-        x += 11.0;
-
-        add(&mut buttons, &mut x, ToolbarButtonId::Cancel, 34.0);
-
-        ToolbarLayout {
-            bar,
-            div1_x,
-            div2_x,
-            buttons,
-        }
+    fn toolbar_layout(&self, is_win_mode: bool) -> ToolbarLayout {
+        compute_toolbar_layout(self.width_px, self.dpi, is_win_mode)
     }
 
-    fn hit_test_toolbar_btn(&self, local_x_dip: f32, local_y_dip: f32) -> Option<ToolbarButtonId> {
+    fn hit_test_toolbar_btn(
+        &self,
+        local_x_dip: f32,
+        local_y_dip: f32,
+        is_win_mode: bool,
+    ) -> Option<ToolbarButtonId> {
         if !self.is_primary_bar {
             return None;
         }
-        let tl = self.toolbar_layout();
+        let tl = self.toolbar_layout(is_win_mode);
         for (id, rect) in tl.buttons {
             if in_rect(local_x_dip, local_y_dip, rect) {
                 return Some(id);
@@ -325,28 +358,36 @@ impl MonitorOverlaySlot {
         None
     }
 
-    fn is_over_toolbar_bar(&self, local_x_dip: f32, local_y_dip: f32) -> bool {
+    fn is_over_toolbar_bar(&self, local_x_dip: f32, local_y_dip: f32, is_win_mode: bool) -> bool {
         if !self.is_primary_bar {
             return false;
         }
-        in_rect(local_x_dip, local_y_dip, self.toolbar_layout().bar)
+        in_rect(
+            local_x_dip,
+            local_y_dip,
+            self.toolbar_layout(is_win_mode).bar,
+        )
     }
 
-    fn hit_test_toolbar(&self, local_x_dip: f32, local_y_dip: f32) -> Option<ToolbarHit> {
-        let btn = self.hit_test_toolbar_btn(local_x_dip, local_y_dip)?;
+    fn hit_test_toolbar(
+        &self,
+        local_x_dip: f32,
+        local_y_dip: f32,
+        mode: CaptureMode,
+        initial_privacy: CapturePrivacy,
+    ) -> Option<ToolbarHit> {
+        let btn =
+            self.hit_test_toolbar_btn(local_x_dip, local_y_dip, mode == CaptureMode::Window)?;
         Some(match btn {
             ToolbarButtonId::RectMode => ToolbarHit::SetMode(CaptureMode::Rect),
             ToolbarButtonId::WindowMode => ToolbarHit::SetMode(CaptureMode::Window),
             ToolbarButtonId::WindowBorders => ToolbarHit::ToggleWindowBorders,
             ToolbarButtonId::Fullscreen => ToolbarHit::Outcome(OverlayOutcome::Fullscreen),
-            ToolbarButtonId::Timer3s => {
-                let st = self.shared.borrow();
-                ToolbarHit::Outcome(OverlayOutcome::StartTimer {
-                    seconds: 3,
-                    mode: st.mode,
-                    privacy: st.initial_privacy,
-                })
-            }
+            ToolbarButtonId::Timer3s => ToolbarHit::Outcome(OverlayOutcome::StartTimer {
+                seconds: 3,
+                mode,
+                privacy: initial_privacy,
+            }),
             ToolbarButtonId::Cancel => ToolbarHit::Outcome(OverlayOutcome::Cancelled),
         })
     }
@@ -628,7 +669,8 @@ impl MonitorOverlaySlot {
                         {
                             let lx = cp.x - self.layout.logical_rect_dip.left;
                             let ly = cp.y - self.layout.logical_rect_dip.top;
-                            if !self.is_over_toolbar_bar(lx, ly) {
+                            if !self.is_over_toolbar_bar(lx, ly, active_mode == CaptureMode::Window)
+                            {
                                 self.d2d_context.DrawLine(
                                     D2D_POINT_2F { x: lx, y: 0.0 },
                                     D2D_POINT_2F {
@@ -656,7 +698,7 @@ impl MonitorOverlaySlot {
             }
 
             if self.is_primary_bar {
-                let tl = self.toolbar_layout();
+                let tl = self.toolbar_layout(active_mode == CaptureMode::Window);
                 let _ = draw_soft_shadow(&self.d2d_context, tl.bar, 14.0, 14.0);
                 let _ = draw_glass_panel(
                     &self.d2d_context,
@@ -1083,10 +1125,14 @@ unsafe extern "system" fn overlay_wnd_proc(
             WM_LBUTTONDOWN => {
                 let x_px = (lparam.0 & 0xffff) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+                let (cur_mode, initial_privacy) = {
+                    let st = shared.borrow();
+                    (st.mode, st.initial_privacy)
+                };
                 let toolbar_hit = {
                     let s = slot_rc.borrow();
                     let scale = s.dpi.max(96) as f32 / 96.0;
-                    s.hit_test_toolbar(x_px / scale, y_px / scale)
+                    s.hit_test_toolbar(x_px / scale, y_px / scale, cur_mode, initial_privacy)
                 };
                 if let Some(hit) = toolbar_hit {
                     match hit {
@@ -1101,50 +1147,26 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 st.drag_start_dip = None;
                                 st.drag_current_dip = None;
                                 if next_mode == CaptureMode::Window {
-                                    let mut pt = POINT::default();
-                                    let _ = GetCursorPos(&mut pt);
-                                    st.hovered_window_idx = hit_test_window_with_bounds(
-                                        &st.capturable_windows,
-                                        pt.x,
-                                        pt.y,
-                                        st.include_window_borders,
-                                    )
-                                    .and_then(|w| {
-                                        st.capturable_windows
-                                            .iter()
-                                            .position(|c| c.hwnd_raw == w.hwnd_raw)
-                                    });
+                                    st.refresh_hovered_window_at_cursor();
                                 } else {
                                     st.hovered_window_idx = None;
                                 }
                             }
-                            shared.borrow().render_all();
+                            render_all_shared(&shared);
                         }
                         ToolbarHit::ToggleWindowBorders => {
                             {
                                 let mut st = shared.borrow_mut();
                                 st.include_window_borders = !st.include_window_borders;
                                 if st.mode == CaptureMode::Window {
-                                    let mut pt = POINT::default();
-                                    let _ = GetCursorPos(&mut pt);
-                                    st.hovered_window_idx = hit_test_window_with_bounds(
-                                        &st.capturable_windows,
-                                        pt.x,
-                                        pt.y,
-                                        st.include_window_borders,
-                                    )
-                                    .and_then(|w| {
-                                        st.capturable_windows
-                                            .iter()
-                                            .position(|c| c.hwnd_raw == w.hwnd_raw)
-                                    });
+                                    st.refresh_hovered_window_at_cursor();
                                 }
                             }
-                            shared.borrow().render_all();
+                            render_all_shared(&shared);
                         }
                     }
                     Some(LRESULT(0))
-                } else if shared.borrow().mode == CaptureMode::Window {
+                } else if cur_mode == CaptureMode::Window {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let mut st = shared.borrow_mut();
@@ -1198,20 +1220,19 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let _ = GetCursorPos(&mut pt);
                 let mut local = pt;
                 let _ = ScreenToClient(hwnd, &mut local);
-                let (x_dip, y_dip) = {
+                let mode = shared.borrow().mode;
+                let is_win_mode = mode == CaptureMode::Window;
+                let (btn_hit, over_bar) = {
                     let s = slot_rc.borrow();
                     let scale = s.dpi.max(96) as f32 / 96.0;
-                    (local.x as f32 / scale, local.y as f32 / scale)
-                };
-                let (btn_hit, over_bar, mode) = {
-                    let s = slot_rc.borrow();
+                    let x_dip = local.x as f32 / scale;
+                    let y_dip = local.y as f32 / scale;
                     (
-                        s.hit_test_toolbar_btn(x_dip, y_dip),
-                        s.is_over_toolbar_bar(x_dip, y_dip),
-                        shared.borrow().mode,
+                        s.hit_test_toolbar_btn(x_dip, y_dip, is_win_mode),
+                        s.is_over_toolbar_bar(x_dip, y_dip, is_win_mode),
                     )
                 };
-                let cursor_id = if btn_hit.is_some() || (mode == CaptureMode::Window && !over_bar) {
+                let cursor_id = if btn_hit.is_some() || (is_win_mode && !over_bar) {
                     IDC_HAND
                 } else if over_bar {
                     IDC_ARROW
@@ -1226,21 +1247,23 @@ unsafe extern "system" fn overlay_wnd_proc(
             WM_MOUSEMOVE => {
                 let x_px = (lparam.0 & 0xffff) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
-                let (local_x_dip, local_y_dip) = {
-                    let s = slot_rc.borrow();
-                    let scale = s.dpi.max(96) as f32 / 96.0;
-                    (x_px / scale, y_px / scale)
-                };
-                let next_btn_hit = slot_rc
-                    .borrow()
-                    .hit_test_toolbar_btn(local_x_dip, local_y_dip);
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-
                 let (dragging, mode) = {
                     let st = shared.borrow();
                     (st.is_dragging, st.mode)
                 };
+                let is_win_mode = mode == CaptureMode::Window;
+                let (next_btn_hit, over_bar) = {
+                    let s = slot_rc.borrow();
+                    let scale = s.dpi.max(96) as f32 / 96.0;
+                    let local_x_dip = x_px / scale;
+                    let local_y_dip = y_px / scale;
+                    (
+                        s.hit_test_toolbar_btn(local_x_dip, local_y_dip, is_win_mode),
+                        s.is_over_toolbar_bar(local_x_dip, local_y_dip, is_win_mode),
+                    )
+                };
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
 
                 if dragging {
                     {
@@ -1250,30 +1273,17 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.cursor_dip = Some(cur_dip);
                         st.hover_hit = next_btn_hit;
                     }
-                    shared.borrow().render_all();
+                    render_all_shared(&shared);
                     Some(LRESULT(0))
-                } else if mode == CaptureMode::Window {
+                } else if is_win_mode {
                     let changed = {
                         let mut st = shared.borrow_mut();
                         let cur_dip = st.screen_px_to_dip(pt);
                         st.cursor_dip = Some(cur_dip);
-                        let over_bar = slot_rc
-                            .borrow()
-                            .is_over_toolbar_bar(local_x_dip, local_y_dip);
                         let next_idx = if over_bar {
                             None
                         } else {
-                            hit_test_window_with_bounds(
-                                &st.capturable_windows,
-                                pt.x,
-                                pt.y,
-                                st.include_window_borders,
-                            )
-                            .and_then(|w| {
-                                st.capturable_windows
-                                    .iter()
-                                    .position(|c| c.hwnd_raw == w.hwnd_raw)
-                            })
+                            st.hovered_window_idx_at_px(pt.x, pt.y)
                         };
                         let hover_changed = next_btn_hit != st.hover_hit;
                         let win_changed = next_idx != st.hovered_window_idx;
@@ -1282,7 +1292,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         hover_changed || win_changed
                     };
                     if changed {
-                        shared.borrow().render_all();
+                        render_all_shared(&shared);
                     }
                     Some(LRESULT(0))
                 } else {
@@ -1294,7 +1304,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         true
                     };
                     if need_redraw {
-                        shared.borrow().render_all();
+                        render_all_shared(&shared);
                     }
                     Some(LRESULT(0))
                 }
@@ -1337,7 +1347,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.outcome.is_none()
                     };
                     if final_sel {
-                        shared.borrow().render_all();
+                        render_all_shared(&shared);
                     }
                     Some(LRESULT(0))
                 } else {
@@ -1358,7 +1368,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.mode = CaptureMode::Rect;
                         st.hovered_window_idx = None;
                     }
-                    shared.borrow().render_all();
+                    render_all_shared(&shared);
                     Some(LRESULT(0))
                 } else if wparam.0 == b'W' as usize {
                     {
@@ -1367,41 +1377,17 @@ unsafe extern "system" fn overlay_wnd_proc(
                         st.is_dragging = false;
                         st.drag_start_dip = None;
                         st.drag_current_dip = None;
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        st.hovered_window_idx = hit_test_window_with_bounds(
-                            &st.capturable_windows,
-                            pt.x,
-                            pt.y,
-                            st.include_window_borders,
-                        )
-                        .and_then(|w| {
-                            st.capturable_windows
-                                .iter()
-                                .position(|c| c.hwnd_raw == w.hwnd_raw)
-                        });
+                        st.refresh_hovered_window_at_cursor();
                     }
-                    shared.borrow().render_all();
+                    render_all_shared(&shared);
                     Some(LRESULT(0))
                 } else if wparam.0 == b'B' as usize && shared.borrow().mode == CaptureMode::Window {
                     {
                         let mut st = shared.borrow_mut();
                         st.include_window_borders = !st.include_window_borders;
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        st.hovered_window_idx = hit_test_window_with_bounds(
-                            &st.capturable_windows,
-                            pt.x,
-                            pt.y,
-                            st.include_window_borders,
-                        )
-                        .and_then(|w| {
-                            st.capturable_windows
-                                .iter()
-                                .position(|c| c.hwnd_raw == w.hwnd_raw)
-                        });
+                        st.refresh_hovered_window_at_cursor();
                     }
-                    shared.borrow().render_all();
+                    render_all_shared(&shared);
                     Some(LRESULT(0))
                 } else {
                     None
@@ -1417,4 +1403,54 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_mode_toolbar_and_hover_do_not_reborrow_shared_state() {
+        let win_layout = compute_toolbar_layout(1920, 96, true);
+        let rect_layout = compute_toolbar_layout(1920, 96, false);
+        assert!(win_layout
+            .buttons
+            .iter()
+            .any(|(id, _)| *id == ToolbarButtonId::WindowBorders));
+        assert!(!rect_layout
+            .buttons
+            .iter()
+            .any(|(id, _)| *id == ToolbarButtonId::WindowBorders));
+
+        let shared = Rc::new(RefCell::new(SharedOverlayState {
+            mode: CaptureMode::Window,
+            capturable_windows: vec![CapturableWindow {
+                hwnd_raw: 42,
+                bounds_px: PhysicalRect::from_xywh(100, 100, 400, 300),
+                window_rect_px: PhysicalRect::from_xywh(92, 100, 416, 308),
+                title: "Test".to_string(),
+                process_name: "test.exe".to_string(),
+            }],
+            ..Default::default()
+        }));
+
+        let over_bar = in_rect(
+            win_layout.bar.left + 10.0,
+            win_layout.bar.top + 10.0,
+            win_layout.bar,
+        );
+        assert!(over_bar);
+
+        {
+            let mut st = shared.borrow_mut();
+            let over_outside = in_rect(200.0, 200.0, compute_toolbar_layout(1920, 96, true).bar);
+            st.hovered_window_idx = if over_outside {
+                None
+            } else {
+                st.hovered_window_idx_at_px(200, 200)
+            };
+        }
+        assert_eq!(shared.borrow().hovered_window_idx, Some(0));
+        render_all_shared(&shared);
+    }
 }
