@@ -5,7 +5,24 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version increment for release (patch = last digit)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   check-and-build:
@@ -37,3 +54,95 @@ jobs:
         with:
           name: snipping-tool-windows-x64
           path: target/release/snipping-tool.exe
+
+  release:
+    needs: check-and-build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: snipping-tool-windows-x64
+          path: target/release
+
+      - name: Compute and push next version tag
+        id: version
+        shell: pwsh
+        env:
+          BUMP: ${{ github.event.inputs.bump || 'patch' }}
+        run: |
+          git fetch --tags --force
+
+          $existingAtHead = $null
+          if ("${{ github.event_name }}" -eq "push") {
+            $existingAtHead = git tag --points-at HEAD "v[0-9]*.[0-9]*.[0-9]*" | Select-Object -First 1
+          }
+
+          if ($existingAtHead) {
+            $nextTag = $existingAtHead.Trim()
+            $nextVersion = $nextTag.TrimStart('v')
+          } else {
+            $tags = git tag -l "v[0-9]*.[0-9]*.[0-9]*" |
+              Where-Object { $_ -match '^v(\d+)\.(\d+)\.(\d+)$' } |
+              Sort-Object { [version]($_.TrimStart('v')) }
+
+            if (-not $tags) {
+              $nextVersion = "0.1.0"
+            } else {
+              $latest = ($tags | Select-Object -Last 1).Trim()
+              if ($latest -notmatch '^v(\d+)\.(\d+)\.(\d+)$') {
+                throw "Unexpected tag format: $latest"
+              }
+              $major = [int]$matches[1]
+              $minor = [int]$matches[2]
+              $patch = [int]$matches[3]
+
+              switch ($env:BUMP) {
+                "major" { $nextVersion = "$($major + 1).0.0" }
+                "minor" { $nextVersion = "$major.$($minor + 1).0" }
+                default { $nextVersion = "$major.$minor.$($patch + 1)" }
+              }
+            }
+
+            $nextTag = "v$nextVersion"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a $nextTag -m "Release $nextTag"
+            git push origin $nextTag
+          }
+
+          "tag=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$nextVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $nextTag"
+
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) {
+              $iscc = $candidate
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" ".\installer\snipping-tool.iss"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            target/release/snipping-tool.exe
+            target/installer/SnippingToolRust-${{ steps.version.outputs.version }}-x64-setup.exe

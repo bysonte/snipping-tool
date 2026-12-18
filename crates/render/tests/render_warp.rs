@@ -281,7 +281,10 @@ fn thin_stroke_and_elevation_shadows_render_distinctly_on_white() {
     let thin_px = count_non_white(1.0);
     let thick_px = count_non_white(5.0);
     assert!(thin_px > 0);
-    assert!(thin_px < thick_px, "thin={thin_px} should be < thick={thick_px}");
+    assert!(
+        thin_px < thick_px,
+        "thin={thin_px} should be < thick={thick_px}"
+    );
 
     let white_bg = Arc::new(RgbaBuffer::new_checked(240, 160, vec![255u8; 240 * 160 * 4]).unwrap());
     let mut doc = Document::new(CaptureId::new_v7(), white_bg);
@@ -338,13 +341,19 @@ fn thin_stroke_and_elevation_shadows_render_distinctly_on_white() {
     assert_eq!(px_at(55, 10), [255, 255, 255]);
     // 3 px below the rect bottom edge (x=55, y=63) has subtle neutral shadow
     let rect_shadow = px_at(55, 63);
-    assert!(rect_shadow[0] < 255 && rect_shadow[0] > 150, "rect shadow: {rect_shadow:?}");
+    assert!(
+        rect_shadow[0] < 255 && rect_shadow[0] > 150,
+        "rect shadow: {rect_shadow:?}"
+    );
 
     // 8 px above arrow shaft (x=150, y=30) stays pure white
     assert_eq!(px_at(150, 30), [255, 255, 255]);
     // 3 px below arrow shaft (x=150, y=43) has subtle shadow
     let arrow_shadow = px_at(150, 43);
-    assert!(arrow_shadow[0] < 255 && arrow_shadow[0] > 150, "arrow shadow: {arrow_shadow:?}");
+    assert!(
+        arrow_shadow[0] < 255 && arrow_shadow[0] > 150,
+        "arrow shadow: {arrow_shadow:?}"
+    );
 
     // 8 px above text pill (x=55, y=80) stays pure white
     assert_eq!(px_at(55, 80), [255, 255, 255]);
@@ -352,7 +361,10 @@ fn thin_stroke_and_elevation_shadows_render_distinctly_on_white() {
     let pill_shadow = (116..=126)
         .map(|y| px_at(55, y))
         .find(|rgb| rgb[0] < 255 && rgb[0] > 150 && rgb[0] == rgb[1] && rgb[1] == rgb[2]);
-    assert!(pill_shadow.is_some(), "expected subtle neutral shadow below text pill");
+    assert!(
+        pill_shadow.is_some(),
+        "expected subtle neutral shadow below text pill"
+    );
 }
 
 #[test]

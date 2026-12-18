@@ -6,9 +6,9 @@ use snip_core::commands::{CommandStack, EditCommand, MAX_UNDO_STEPS};
 use snip_core::document::{
     clamp_snap_stroke_px, contrast_text_for_pill, highlighter_stroke_from_base,
     step_badge_radius_from_stroke, text_bg_for_color, text_font_size_from_stroke, Annotation,
-    AnnotationId, CaptureId, ColorRgba8, Document, PointF, RectF, RedactionRegion,
-    RedactionStyle, ResizeHandle, RgbaBuffer, ShapeKind, TextBgStyle, DEFAULT_TEXT_TRANSLUCENT_BG,
-    MAX_STROKE_PX, MIN_STROKE_PX,
+    AnnotationId, CaptureId, ColorRgba8, Document, PointF, RectF, RedactionRegion, RedactionStyle,
+    ResizeHandle, RgbaBuffer, ShapeKind, TextBgStyle, DEFAULT_TEXT_TRANSLUCENT_BG, MAX_STROKE_PX,
+    MIN_STROKE_PX,
 };
 use snip_core::geometry::{
     plan_stitch, DpiScale, LogicalPoint, LogicalRect, MonitorDescriptor, MonitorId, PhysicalRect,

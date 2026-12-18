@@ -10,9 +10,8 @@ use snip_render::scene::{
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext, ID2D1Factory, ID2D1StrokeStyle, D2D1_CAP_STYLE_FLAT,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1StrokeStyle, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextLayout, DWRITE_HIT_TEST_METRICS,
@@ -463,12 +462,7 @@ impl InlineTextEdit {
         Ok((layout, rect))
     }
 
-    pub fn hit_test_zone(
-        &self,
-        dwrite: &IDWriteFactory,
-        pt_doc: PointF,
-        zoom: f32,
-    ) -> EditHitZone {
+    pub fn hit_test_zone(&self, dwrite: &IDWriteFactory, pt_doc: PointF, zoom: f32) -> EditHitZone {
         let Ok((_, r)) = self.build_edit_layout(dwrite) else {
             return EditHitZone::Outside;
         };
@@ -565,7 +559,13 @@ impl InlineTextEdit {
             let mut is_inside = BOOL(0);
             let mut ht = DWRITE_HIT_TEST_METRICS::default();
             if unsafe {
-                layout.HitTestPoint(target_x, target_y, &mut is_trailing, &mut is_inside, &mut ht)
+                layout.HitTestPoint(
+                    target_x,
+                    target_y,
+                    &mut is_trailing,
+                    &mut is_inside,
+                    &mut ht,
+                )
             }
             .is_ok()
             {
@@ -685,8 +685,10 @@ impl InlineTextEdit {
             let mut cx = 0.0f32;
             let mut cy = 0.0f32;
             let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-            if unsafe { layout.HitTestTextPosition(caret_u16, false, &mut cx, &mut cy, &mut metrics) }
-                .is_ok()
+            if unsafe {
+                layout.HitTestTextPosition(caret_u16, false, &mut cx, &mut cy, &mut metrics)
+            }
+            .is_ok()
             {
                 let caret_x = ox + cx;
                 let caret_top = oy + cy + 1.0;

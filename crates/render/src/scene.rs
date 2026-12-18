@@ -682,7 +682,11 @@ fn draw_arrow(
 
     let w = stroke_px.max(1.0);
     let s = (0.78 + w * 0.08).clamp(0.82, 1.35);
-    for (dy_off, expand_px, alpha) in [(2.6 * s, 1.9 * s, 14), (1.6 * s, 1.0 * s, 28), (0.8 * s, 0.4 * s, 44)] {
+    for (dy_off, expand_px, alpha) in [
+        (2.6 * s, 1.9 * s, 14),
+        (1.6 * s, 1.0 * s, 28),
+        (0.8 * s, 0.4 * s, 44),
+    ] {
         let shadow_geom = build_arrow_geometry(factory, start, end, w, expand_px)?;
         let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
         with_doc_offset(dc, 0.0, dy_off, || {

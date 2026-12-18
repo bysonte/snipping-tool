@@ -1,5 +1,7 @@
 #define MyAppName "Snipping Tool Rust"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppExeName "snipping-tool.exe"
 
 [Setup]

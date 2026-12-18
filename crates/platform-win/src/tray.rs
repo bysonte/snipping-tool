@@ -24,9 +24,9 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GetSystemMetrics, MessageBoxW, PostMessageW, SendMessageW, HICON,
-    ICONINFO, ICON_BIG, ICON_SMALL, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
-    MB_OK, MB_SETFOREGROUND, MB_YESNO, SM_CXICON, SM_CXSMICON, SW_SHOWNORMAL, WM_SETICON,
+    CreateIconIndirect, GetSystemMetrics, MessageBoxW, PostMessageW, SendMessageW, HICON, ICONINFO,
+    ICON_BIG, ICON_SMALL, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    MB_SETFOREGROUND, MB_YESNO, SM_CXICON, SM_CXSMICON, SW_SHOWNORMAL, WM_SETICON,
 };
 
 pub struct SingleInstanceGuard(HANDLE);
@@ -669,7 +669,12 @@ pub fn apply_app_window_icon(hwnd: HWND) {
     let (big, small) = app_window_icons();
     unsafe {
         if !big.is_invalid() {
-            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big.0 as isize));
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(big.0 as isize),
+            );
         }
         if !small.is_invalid() {
             SendMessageW(

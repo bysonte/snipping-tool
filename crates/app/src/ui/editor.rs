@@ -24,10 +24,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -47,9 +47,9 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_OEM_4, VK_OEM_6, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_SUBTRACT, VK_UP,
+    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_OEM_4,
+    VK_OEM_6, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
@@ -581,7 +581,12 @@ impl EditorSlot {
         }
         if commit_to_selected {
             if let Some(sel_id) = self.selected_id {
-                if let Some(before) = self.doc.annotations.iter().find(|a| a.id() == sel_id).cloned()
+                if let Some(before) = self
+                    .doc
+                    .annotations
+                    .iter()
+                    .find(|a| a.id() == sel_id)
+                    .cloned()
                 {
                     let after = before.with_stroke_px(snapped);
                     if after != before {
@@ -1041,7 +1046,10 @@ impl EditorSlot {
             if render_res.is_ok() {
                 if let Some(r) = edit_box_doc {
                     if let Some(ref edit) = self.active_edit {
-                        let (dl, dt) = self.doc_to_dip(PointF { x: r.left, y: r.top });
+                        let (dl, dt) = self.doc_to_dip(PointF {
+                            x: r.left,
+                            y: r.top,
+                        });
                         let (dr, db) = self.doc_to_dip(PointF {
                             x: r.right,
                             y: r.bottom,
@@ -1206,7 +1214,11 @@ impl EditorSlot {
                                     right: rect.left + 30.0,
                                     bottom: rect.bottom,
                                 },
-                                if open { &accent_bright } else { &secondary_brush },
+                                if open {
+                                    &accent_bright
+                                } else {
+                                    &secondary_brush
+                                },
                             );
                             let lbl = format!("{} px", font_px.round() as i32);
                             draw_aligned_text(
@@ -1806,14 +1818,8 @@ impl EditorSlot {
             if !self.stroke_popover_open {
                 if let Some((item, anchor)) = hovered_tooltip {
                     let (lbl, sc) = self.tooltip_for_item(item);
-                    let _ = draw_tooltip_pill(
-                        &self.d2d_context,
-                        &self.dwrite,
-                        anchor,
-                        lbl,
-                        sc,
-                        win_w,
-                    );
+                    let _ =
+                        draw_tooltip_pill(&self.d2d_context, &self.dwrite, anchor, lbl, sc, win_w);
                 }
             }
 
@@ -2448,12 +2454,9 @@ unsafe extern "system" fn editor_wnd_proc(
 
                         if s.active_edit.is_some() {
                             let dwrite = s.dwrite.clone();
-                            let zone = s
-                                .active_edit
-                                .as_ref()
-                                .map_or(EditHitZone::Outside, |e| {
-                                    e.hit_test_zone(&dwrite, pt_unclamped, zoom)
-                                });
+                            let zone = s.active_edit.as_ref().map_or(EditHitZone::Outside, |e| {
+                                e.hit_test_zone(&dwrite, pt_unclamped, zoom)
+                            });
                             match zone {
                                 EditHitZone::Interior => {
                                     if let Some(ref mut edit) = s.active_edit {
@@ -2509,7 +2512,8 @@ unsafe extern "system" fn editor_wnd_proc(
                                                 let _ = SetCapture(hwnd);
                                             } else if was_empty {
                                                 s.spawn_new_text_edit(pt);
-                                                s.drag = Some(DragDraft::TextBoxCreate { start: pt });
+                                                s.drag =
+                                                    Some(DragDraft::TextBoxCreate { start: pt });
                                                 let _ = SetCapture(hwnd);
                                             }
                                         }
@@ -2673,8 +2677,7 @@ unsafe extern "system" fn editor_wnd_proc(
             }
             WM_MOUSELEAVE => {
                 let mut s = slot_rc.borrow_mut();
-                let changed =
-                    s.hover_item.take().is_some() || s.hover_popover.take().is_some();
+                let changed = s.hover_item.take().is_some() || s.hover_popover.take().is_some();
                 if changed {
                     let _ = s.render();
                 }
@@ -2703,10 +2706,18 @@ unsafe extern "system" fn editor_wnd_proc(
                     };
                     enum EditMoveUpdate {
                         None,
-                        BoxCreate { start: PointF },
+                        BoxCreate {
+                            start: PointF,
+                        },
                         Select,
-                        Move { start_doc: PointF, orig_origin: PointF },
-                        Resize { start_doc_x: f32, orig_wrap_w: f32 },
+                        Move {
+                            start_doc: PointF,
+                            orig_origin: PointF,
+                        },
+                        Resize {
+                            start_doc_x: f32,
+                            orig_wrap_w: f32,
+                        },
                     }
                     let mut edit_update = EditMoveUpdate::None;
                     if let Some(ref mut draft) = s.drag {
@@ -3221,11 +3232,7 @@ fn handle_inline_text_keydown(
                 }
             }
             k if ctrl_down && k == b'Z' as u16 => {
-                changed = if shift_down {
-                    edit.redo()
-                } else {
-                    edit.undo()
-                };
+                changed = if shift_down { edit.redo() } else { edit.undo() };
             }
             k if ctrl_down && k == b'Y' as u16 => {
                 changed = edit.redo();
