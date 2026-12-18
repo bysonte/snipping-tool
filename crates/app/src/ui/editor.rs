@@ -5,8 +5,10 @@ use std::rc::Rc;
 
 use snip_core::commands::{CommandStack, EditCommand};
 use snip_core::document::{
-    Annotation, AnnotationId, ColorRgba8, Document, PointF, RectF, RedactionRegion, ResizeHandle,
-    ShapeKind, TextBgStyle,
+    clamp_snap_stroke_px, highlighter_stroke_from_base, step_badge_radius_from_stroke,
+    text_bg_for_color, text_font_size_from_stroke, Annotation, AnnotationId, ColorRgba8,
+    Document, PointF, RectF, RedactionRegion, ResizeHandle, ShapeKind, DEFAULT_STROKE_PX,
+    MAX_STROKE_PX, MIN_STROKE_PX, STROKE_STEP_PX,
 };
 use snip_core::geometry::PhysicalRect;
 use snip_core::ports::CoreError;
@@ -21,14 +23,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -47,8 +51,8 @@ use windows::Win32::UI::Controls::{EM_SETMARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_UP,
+    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_4, VK_OEM_6,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
@@ -68,12 +72,12 @@ use crate::coordinator::ActiveEditorSession;
 use crate::ui::icons::{draw_icon, UiIcon};
 use crate::ui::{
     apply_modern_window_chrome, create_brush, create_text_format, draw_aligned_text,
-    draw_soft_shadow, draw_tooltip_pill, draw_vertical_divider, measure_text_width, COLOR_ACCENT,
-    COLOR_ACCENT_BORDER, COLOR_ACCENT_BRIGHT, COLOR_ACCENT_HOVER, COLOR_ACCENT_TINT,
-    COLOR_BG_ELEVATED, COLOR_BG_ELEVATED_HOVER, COLOR_BG_SURFACE_SOLID, COLOR_BORDER_STRONG,
-    COLOR_BORDER_SUBTLE, COLOR_CANVAS_BG, COLOR_CANVAS_DOT, COLOR_GHOST_HOVER, COLOR_SUCCESS,
-    COLOR_TEXT_DISABLED, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_WARNING,
-    COLOR_WARNING_BORDER, COLOR_WARNING_TINT,
+    draw_glass_panel, draw_soft_shadow, draw_tooltip_pill, draw_vertical_divider,
+    measure_text_width, COLOR_ACCENT, COLOR_ACCENT_BORDER, COLOR_ACCENT_BRIGHT, COLOR_ACCENT_HOVER,
+    COLOR_ACCENT_TINT, COLOR_BG_ELEVATED, COLOR_BG_ELEVATED_HOVER, COLOR_BG_SURFACE_SOLID,
+    COLOR_BORDER_STRONG, COLOR_BORDER_SUBTLE, COLOR_CANVAS_BG, COLOR_CANVAS_DOT, COLOR_GHOST_HOVER,
+    COLOR_SUCCESS, COLOR_TEXT_DISABLED, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY,
+    COLOR_WARNING, COLOR_WARNING_BORDER, COLOR_WARNING_TINT,
 };
 
 const TOOLBAR_HEIGHT_DIP: f32 = 56.0;
@@ -83,6 +87,7 @@ const EDIT_CTRL_ID: isize = 2001;
 const MIN_MANUAL_ZOOM: f32 = 0.15;
 const MAX_MANUAL_ZOOM: f32 = 8.0;
 const HANDLE_HALF_DIP: f32 = 4.5;
+const STROKE_PRESETS: [f32; 5] = [1.0, 2.0, 3.0, 4.5, 7.0];
 
 const PALETTE: [ColorRgba8; 6] = [
     ColorRgba8::new(239, 68, 68, 255),   // Red
@@ -108,7 +113,7 @@ pub enum EditorEvent {
 enum ToolbarItem {
     Tool(ActiveTool),
     Color(usize),
-    Stroke(u8),
+    StrokeTrigger,
     ToggleRedactionStyle,
     Undo,
     Redo,
@@ -117,6 +122,28 @@ enum ToolbarItem {
     CopyPath,
     DragFile,
     ConfirmPrivate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrokePopoverItem {
+    Decrement,
+    Increment,
+    Slider,
+    Preset(usize),
+    Background,
+}
+
+struct StrokePopoverLayout {
+    panel: D2D_RECT_F,
+    dec_btn: D2D_RECT_F,
+    value_rect: D2D_RECT_F,
+    inc_btn: D2D_RECT_F,
+    preview_rect: D2D_RECT_F,
+    slider_hit: D2D_RECT_F,
+    track_left: f32,
+    track_right: f32,
+    track_cy: f32,
+    presets: [(f32, D2D_RECT_F); 5],
 }
 
 struct EditorActiveEdit {
@@ -165,6 +192,10 @@ enum DragDraft {
         start_dip: (f32, f32),
         start_pan: (f32, f32),
     },
+    StrokeSlider {
+        before_selected: Option<Annotation>,
+        current_selected: Option<Annotation>,
+    },
 }
 
 struct EditorSlot {
@@ -192,6 +223,8 @@ struct EditorSlot {
     active_edit: Option<EditorActiveEdit>,
     edit_bg_brush: HBRUSH,
     hover_item: Option<ToolbarItem>,
+    stroke_popover_open: bool,
+    hover_popover: Option<StrokePopoverItem>,
     status_hint: String,
     pending_events: Vec<EditorEvent>,
 }
@@ -359,20 +392,18 @@ impl EditorSlot {
         let div2_x = x;
         x += 10.0;
 
-        // Stroke selector (28x28)
-        for s in [3u8, 5u8, 8u8] {
-            items.push((
-                ToolbarItem::Stroke(s),
-                "",
-                D2D_RECT_F {
-                    left: x,
-                    top: btn_top + 2.0,
-                    right: x + 28.0,
-                    bottom: btn_top + 30.0,
-                },
-            ));
-            x += 30.0;
-        }
+        // Stroke selector trigger pill (90x30)
+        items.push((
+            ToolbarItem::StrokeTrigger,
+            "",
+            D2D_RECT_F {
+                left: x,
+                top: btn_top + 1.0,
+                right: x + 90.0,
+                bottom: btn_top + 31.0,
+            },
+        ));
+        x += 92.0;
 
         if self.active_tool == ActiveTool::Redaction
             || self.private_deferred
@@ -499,9 +530,7 @@ impl EditorSlot {
             ToolbarItem::Color(3) => ("Azul", None),
             ToolbarItem::Color(4) => ("Violeta", None),
             ToolbarItem::Color(_) => ("Blanco", None),
-            ToolbarItem::Stroke(3) => ("Grosor 3 px", None),
-            ToolbarItem::Stroke(5) => ("Grosor 5 px", None),
-            ToolbarItem::Stroke(_) => ("Grosor 8 px", None),
+            ToolbarItem::StrokeTrigger => ("Grosor de trazo", Some("[ ]")),
             ToolbarItem::ToggleRedactionStyle => match self.redaction_preset {
                 RedactionPreset::Solid => ("Cambiar censura a Mosaico", None),
                 RedactionPreset::Mosaic => ("Cambiar censura a Sólido", None),
@@ -516,16 +545,153 @@ impl EditorSlot {
         }
     }
 
+    fn set_stroke_px(&mut self, px: f32, commit_to_selected: bool) {
+        let snapped = clamp_snap_stroke_px(px);
+        self.stroke_px = snapped;
+        if commit_to_selected {
+            if let Some(sel_id) = self.selected_id {
+                if let Some(before) = self.doc.annotations.iter().find(|a| a.id() == sel_id).cloned()
+                {
+                    let after = before.with_stroke_px(snapped);
+                    if after != before {
+                        self.apply_command(EditCommand::ReplaceAnnotation { before, after });
+                    }
+                }
+            }
+        }
+    }
+
+    fn adjust_stroke_px(&mut self, delta: f32) {
+        self.set_stroke_px(self.stroke_px + delta, true);
+    }
+
+    fn stroke_popover_layout(&self) -> Option<StrokePopoverLayout> {
+        if !self.stroke_popover_open {
+            return None;
+        }
+        let trigger = self
+            .toolbar_buttons()
+            .into_iter()
+            .find(|(item, _, _)| *item == ToolbarItem::StrokeTrigger)?
+            .2;
+        let (win_w, _) = self.window_dip_size();
+        let pop_w = 248.0f32;
+        let pop_h = 148.0f32;
+        let trigger_cx = (trigger.left + trigger.right) * 0.5;
+        let left = (trigger_cx - pop_w * 0.5).clamp(12.0, (win_w - pop_w - 12.0).max(12.0));
+        let top = trigger.bottom + 8.0;
+        let panel = D2D_RECT_F {
+            left,
+            top,
+            right: left + pop_w,
+            bottom: top + pop_h,
+        };
+
+        let header_y = top + 10.0;
+        let inc_btn = D2D_RECT_F {
+            left: panel.right - 12.0 - 22.0,
+            top: header_y,
+            right: panel.right - 12.0,
+            bottom: header_y + 22.0,
+        };
+        let value_rect = D2D_RECT_F {
+            left: inc_btn.left - 54.0,
+            top: header_y,
+            right: inc_btn.left - 4.0,
+            bottom: header_y + 22.0,
+        };
+        let dec_btn = D2D_RECT_F {
+            left: value_rect.left - 24.0,
+            top: header_y,
+            right: value_rect.left - 2.0,
+            bottom: header_y + 22.0,
+        };
+        let preview_rect = D2D_RECT_F {
+            left: left + 12.0,
+            top: header_y + 30.0,
+            right: panel.right - 12.0,
+            bottom: header_y + 58.0,
+        };
+        let slider_hit = D2D_RECT_F {
+            left: left + 10.0,
+            top: preview_rect.bottom + 6.0,
+            right: panel.right - 10.0,
+            bottom: preview_rect.bottom + 34.0,
+        };
+        let track_left = left + 18.0;
+        let track_right = panel.right - 18.0;
+        let track_cy = (slider_hit.top + slider_hit.bottom) * 0.5;
+
+        let preset_top = slider_hit.bottom + 6.0;
+        let preset_h = 30.0f32;
+        let gap = 4.0f32;
+        let inner_w = pop_w - 24.0;
+        let pill_w = (inner_w - gap * 4.0) / 5.0;
+        let mut presets = [(0.0f32, D2D_RECT_F::default()); 5];
+        for (i, &val) in STROKE_PRESETS.iter().enumerate() {
+            let px_left = left + 12.0 + i as f32 * (pill_w + gap);
+            presets[i] = (
+                val,
+                D2D_RECT_F {
+                    left: px_left,
+                    top: preset_top,
+                    right: px_left + pill_w,
+                    bottom: preset_top + preset_h,
+                },
+            );
+        }
+
+        Some(StrokePopoverLayout {
+            panel,
+            dec_btn,
+            value_rect,
+            inc_btn,
+            preview_rect,
+            slider_hit,
+            track_left,
+            track_right,
+            track_cy,
+            presets,
+        })
+    }
+
+    fn hit_test_stroke_popover(&self, x_dip: f32, y_dip: f32) -> Option<StrokePopoverItem> {
+        let layout = self.stroke_popover_layout()?;
+        if !point_in_rect(x_dip, y_dip, layout.panel) {
+            return None;
+        }
+        if point_in_rect(x_dip, y_dip, layout.dec_btn) {
+            return Some(StrokePopoverItem::Decrement);
+        }
+        if point_in_rect(x_dip, y_dip, layout.inc_btn) {
+            return Some(StrokePopoverItem::Increment);
+        }
+        if point_in_rect(x_dip, y_dip, layout.slider_hit) {
+            return Some(StrokePopoverItem::Slider);
+        }
+        for (i, (_, rect)) in layout.presets.iter().enumerate() {
+            if point_in_rect(x_dip, y_dip, *rect) {
+                return Some(StrokePopoverItem::Preset(i));
+            }
+        }
+        Some(StrokePopoverItem::Background)
+    }
+
+    fn stroke_from_slider_x(&self, x_dip: f32) -> f32 {
+        let Some(layout) = self.stroke_popover_layout() else {
+            return self.stroke_px;
+        };
+        let span = (layout.track_right - layout.track_left).max(1.0);
+        let t = ((x_dip - layout.track_left) / span).clamp(0.0, 1.0);
+        clamp_snap_stroke_px(MIN_STROKE_PX + t * (MAX_STROKE_PX - MIN_STROKE_PX))
+    }
+
     fn hit_test_toolbar(&self, x_dip: f32, y_dip: f32) -> Option<ToolbarItem> {
         if y_dip > TOOLBAR_HEIGHT_DIP {
             return None;
         }
         for (item, _, rect) in self.toolbar_buttons() {
-            if x_dip >= rect.left
-                && x_dip <= rect.right
-                && y_dip >= rect.top
-                && y_dip <= rect.bottom
-            {
+            if point_in_rect(x_dip, y_dip, rect) {
                 return Some(item);
             }
         }
@@ -607,7 +773,7 @@ impl EditorSlot {
                         doc.annotations.push(Annotation::Highlighter {
                             id: AnnotationId::new_v7(),
                             points: points.clone(),
-                            stroke_px: (self.stroke_px * 3.8).max(16.0),
+                            stroke_px: highlighter_stroke_from_base(self.stroke_px),
                             color: ColorRgba8::new(color.r, color.g, color.b, 110),
                         });
                     } else {
@@ -627,7 +793,21 @@ impl EditorSlot {
                         *slot_ann = current.clone();
                     }
                 }
-                DragDraft::Pan { .. } => {}
+                DragDraft::StrokeSlider {
+                    current_selected: Some(current),
+                    ..
+                } => {
+                    if let Some(slot_ann) =
+                        doc.annotations.iter_mut().find(|a| a.id() == current.id())
+                    {
+                        *slot_ann = current.clone();
+                    }
+                }
+                DragDraft::Pan { .. }
+                | DragDraft::StrokeSlider {
+                    current_selected: None,
+                    ..
+                } => {}
             }
         }
         doc
@@ -912,40 +1092,108 @@ impl EditorSlot {
                             &sw_brush,
                         );
                     }
-                    ToolbarItem::Stroke(s) => {
-                        let active = (self.stroke_px.round() as u8) == s;
+                    ToolbarItem::StrokeTrigger => {
+                        let open = self.stroke_popover_open;
                         let rr = D2D1_ROUNDED_RECT {
                             rect,
-                            radiusX: 7.0,
-                            radiusY: 7.0,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
                         };
-                        if active {
+                        if open {
                             self.d2d_context.FillRoundedRectangle(&rr, &accent_tint);
                             self.d2d_context
                                 .DrawRoundedRectangle(&rr, &accent_border, 1.0, None);
-                        } else if hovered {
-                            self.d2d_context.FillRoundedRectangle(&rr, &ghost_hover);
+                        } else {
+                            self.d2d_context.FillRoundedRectangle(
+                                &rr,
+                                if hovered { &hover_brush } else { &elev_brush },
+                            );
+                            self.d2d_context.DrawRoundedRectangle(
+                                &rr,
+                                if hovered {
+                                    &border_strong
+                                } else {
+                                    &border_brush
+                                },
+                                1.0,
+                                None,
+                            );
                         }
-                        let cx = (rect.left + rect.right) * 0.5;
+
                         let cy = (rect.top + rect.bottom) * 0.5;
-                        let r_dot = match s {
-                            3 => 2.3,
-                            5 => 3.6,
-                            _ => 5.0,
+                        let c = PALETTE[self.color_idx];
+                        let sample_brush = create_brush(
+                            &self.d2d_context,
+                            D2D1_COLOR_F {
+                                r: f32::from(c.r) / 255.0,
+                                g: f32::from(c.g) / 255.0,
+                                b: f32::from(c.b) / 255.0,
+                                a: 1.0,
+                            },
+                        )?;
+                        let sample_style = create_round_stroke(&self.d2d_context)?;
+                        let sample_w = (self.stroke_px * 0.85).clamp(1.2, 6.5);
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F {
+                                x: rect.left + 10.0,
+                                y: cy,
+                            },
+                            D2D_POINT_2F {
+                                x: rect.left + 25.0,
+                                y: cy,
+                            },
+                            &sample_brush,
+                            sample_w,
+                            &sample_style,
+                        );
+
+                        let lbl = format_stroke_px(self.stroke_px);
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            &lbl,
+                            &btn_fmt,
+                            D2D_RECT_F {
+                                left: rect.left + 31.0,
+                                top: rect.top,
+                                right: rect.right - 18.0,
+                                bottom: rect.bottom,
+                            },
+                            if open { &accent_bright } else { &text_brush },
+                        );
+
+                        let chev_x = rect.right - 11.5;
+                        let chev_brush = if open {
+                            &accent_bright
+                        } else if hovered {
+                            &text_brush
+                        } else {
+                            &secondary_brush
                         };
-                        self.d2d_context.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: cx, y: cy },
-                                radiusX: r_dot,
-                                radiusY: r_dot,
+                        let (cy_a, cy_b) = if open {
+                            (cy + 1.5, cy - 1.5)
+                        } else {
+                            (cy - 1.5, cy + 1.5)
+                        };
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F {
+                                x: chev_x - 3.2,
+                                y: cy_a,
                             },
-                            if active {
-                                &accent_bright
-                            } else if hovered {
-                                &text_brush
-                            } else {
-                                &secondary_brush
+                            D2D_POINT_2F { x: chev_x, y: cy_b },
+                            chev_brush,
+                            1.4,
+                            &sample_style,
+                        );
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: chev_x, y: cy_b },
+                            D2D_POINT_2F {
+                                x: chev_x + 3.2,
+                                y: cy_a,
                             },
+                            chev_brush,
+                            1.4,
+                            &sample_style,
                         );
                     }
                     ToolbarItem::Tool(t) => {
@@ -1352,10 +1600,23 @@ impl EditorSlot {
                 &secondary_brush,
             );
 
-            // Floating hover tooltip drawn last so it floats cleanly over the canvas
-            if let Some((item, anchor)) = hovered_tooltip {
-                let (lbl, sc) = self.tooltip_for_item(item);
-                let _ = draw_tooltip_pill(&self.d2d_context, &self.dwrite, anchor, lbl, sc, win_w);
+            // Floating hover tooltip drawn above canvas (suppressed when stroke popover is open)
+            if !self.stroke_popover_open {
+                if let Some((item, anchor)) = hovered_tooltip {
+                    let (lbl, sc) = self.tooltip_for_item(item);
+                    let _ = draw_tooltip_pill(
+                        &self.d2d_context,
+                        &self.dwrite,
+                        anchor,
+                        lbl,
+                        sc,
+                        win_w,
+                    );
+                }
+            }
+
+            if let Some(pop_layout) = self.stroke_popover_layout() {
+                let _ = draw_stroke_popover(&self.d2d_context, &self.dwrite, self, &pop_layout);
             }
 
             self.d2d_context
@@ -1527,7 +1788,7 @@ impl EditorWindow {
             active_tool: initial_tool,
             selected_id: None,
             color_idx: 0,
-            stroke_px: 3.0,
+            stroke_px: DEFAULT_STROKE_PX,
             zoom_override: None,
             pan_dip: (0.0, 0.0),
             space_down: false,
@@ -1537,6 +1798,8 @@ impl EditorWindow {
             active_edit: None,
             edit_bg_brush: unsafe { CreateSolidBrush(COLORREF(0x0020_1A18)) },
             hover_item: None,
+            stroke_popover_open: false,
+            hover_popover: None,
             status_hint: format!(
                 "{}x{} px",
                 session.document.base_image.width, session.document.base_image.height
@@ -1692,12 +1955,7 @@ fn cleanup_editor_edit(edit: EditorActiveEdit, commit: bool, refocus_hwnd: HWND)
                 content,
                 font_size_px: edit.font_size_doc,
                 color: ColorRgba8::new(255, 255, 255, 255),
-                bg: TextBgStyle::Pill(ColorRgba8::new(
-                    (edit.color.r / 4).max(12),
-                    (edit.color.g / 4).max(16),
-                    (edit.color.b / 4).max(24),
-                    225,
-                )),
+                bg: text_bg_for_color(edit.color),
             }),
             None => TextEditCommit::None,
         }
@@ -1783,7 +2041,7 @@ fn spawn_editor_text(
     commit_active_edit_slot(slot_rc, true, false);
     register_edit_host_class();
 
-    let (editor_hwnd, dpi, ox, oy, zoom, bg_brush, palette_color) = {
+    let (editor_hwnd, dpi, ox, oy, zoom, bg_brush, palette_color, stroke_px) = {
         let s = slot_rc.borrow();
         let (ox, oy, zoom) = s.canvas_transform();
         (
@@ -1794,6 +2052,7 @@ fn spawn_editor_text(
             zoom,
             s.edit_bg_brush,
             PALETTE[s.color_idx],
+            s.stroke_px,
         )
     };
 
@@ -1819,7 +2078,7 @@ fn spawn_editor_text(
             doc_point,
             240.0f32,
             68.0f32,
-            18.0f32,
+            text_font_size_from_stroke(stroke_px),
             String::new(),
             palette_color,
         ),
@@ -2155,6 +2414,8 @@ unsafe extern "system" fn editor_wnd_proc(
                         commit_active_edit_slot(&slot_rc, true, false);
                         let mut s = slot_rc.borrow_mut();
                         s.space_down = false;
+                        s.stroke_popover_open = false;
+                        s.hover_popover = None;
                         s.pending_events.push(EditorEvent::WindowDeactivated);
                     }
                 }
@@ -2203,20 +2464,28 @@ unsafe extern "system" fn editor_wnd_proc(
                 let scale = s.dpi.max(96) as f32 / 96.0;
                 let x_dip = pt_client.x as f32 / scale;
                 let y_dip = pt_client.y as f32 / scale;
-                if ctrl_down {
-                    let factor = if delta_raw > 0.0 {
-                        1.15_f32.powf(delta_raw)
-                    } else {
-                        (1.0 / 1.15_f32).powf(-delta_raw)
-                    };
-                    s.zoom_around_dip(x_dip, y_dip, factor);
-                } else if shift_down {
-                    s.pan_dip.0 += delta_raw * 48.0;
+                let over_stroke_ui = s.hit_test_stroke_popover(x_dip, y_dip).is_some()
+                    || s.hit_test_toolbar(x_dip, y_dip) == Some(ToolbarItem::StrokeTrigger);
+                if over_stroke_ui {
+                    let steps = if delta_raw >= 0.0 { 1.0 } else { -1.0 };
+                    s.adjust_stroke_px(steps * STROKE_STEP_PX);
+                    let _ = s.render();
                 } else {
-                    s.pan_dip.1 += delta_raw * 48.0;
+                    if ctrl_down {
+                        let factor = if delta_raw > 0.0 {
+                            1.15_f32.powf(delta_raw)
+                        } else {
+                            (1.0 / 1.15_f32).powf(-delta_raw)
+                        };
+                        s.zoom_around_dip(x_dip, y_dip, factor);
+                    } else if shift_down {
+                        s.pan_dip.0 += delta_raw * 48.0;
+                    } else {
+                        s.pan_dip.1 += delta_raw * 48.0;
+                    }
+                    sync_active_edit_geometry(&mut s);
+                    let _ = s.render();
                 }
-                sync_active_edit_geometry(&mut s);
-                let _ = s.render();
                 Some(LRESULT(0))
             }
             WM_LBUTTONDBLCLK => {
@@ -2258,7 +2527,60 @@ unsafe extern "system" fn editor_wnd_proc(
                     (x_px / scale, y_px / scale)
                 };
 
-                let toolbar_hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
+                let popover_was_open = slot_rc.borrow().stroke_popover_open;
+                if popover_was_open {
+                    let pop_hit = slot_rc.borrow().hit_test_stroke_popover(x_dip, y_dip);
+                    if let Some(pop_item) = pop_hit {
+                        let mut s = slot_rc.borrow_mut();
+                        match pop_item {
+                            StrokePopoverItem::Decrement => {
+                                s.adjust_stroke_px(-STROKE_STEP_PX);
+                            }
+                            StrokePopoverItem::Increment => {
+                                s.adjust_stroke_px(STROKE_STEP_PX);
+                            }
+                            StrokePopoverItem::Preset(idx) => {
+                                if let Some(&val) = STROKE_PRESETS.get(idx) {
+                                    s.set_stroke_px(val, true);
+                                }
+                            }
+                            StrokePopoverItem::Slider => {
+                                let px = s.stroke_from_slider_x(x_dip);
+                                s.stroke_px = px;
+                                let before_selected = s.selected_id.and_then(|id| {
+                                    s.doc.annotations.iter().find(|a| a.id() == id).cloned()
+                                });
+                                let current_selected =
+                                    before_selected.as_ref().map(|ann| ann.with_stroke_px(px));
+                                s.drag = Some(DragDraft::StrokeSlider {
+                                    before_selected,
+                                    current_selected,
+                                });
+                                let _ = SetCapture(hwnd);
+                            }
+                            StrokePopoverItem::Background => {}
+                        }
+                        let _ = s.render();
+                        let _ = SetFocus(hwnd);
+                    } else {
+                        {
+                            let mut s = slot_rc.borrow_mut();
+                            s.stroke_popover_open = false;
+                            s.hover_popover = None;
+                        }
+                        let toolbar_hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
+                        if toolbar_hit == Some(ToolbarItem::StrokeTrigger) {
+                            let _ = slot_rc.borrow_mut().render();
+                        } else if let Some(item) = toolbar_hit {
+                            handle_toolbar_click(&slot_rc, item);
+                        } else {
+                            let _ = slot_rc.borrow_mut().render();
+                        }
+                        let _ = SetFocus(hwnd);
+                    }
+                    Some(LRESULT(0))
+                } else {
+                    let toolbar_hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
                 if let Some(item) = toolbar_hit {
                     handle_toolbar_click(&slot_rc, item);
                     Some(LRESULT(0))
@@ -2327,7 +2649,7 @@ unsafe extern "system" fn editor_wnd_proc(
                                     Annotation::StepBadge {
                                         id: AnnotationId::new_v7(),
                                         center: pt,
-                                        radius_px: (11.0 + stroke * 0.8).max(13.0),
+                                        radius_px: step_badge_radius_from_stroke(stroke),
                                         color,
                                     },
                                 ));
@@ -2353,6 +2675,7 @@ unsafe extern "system" fn editor_wnd_proc(
                     let _ = SetFocus(hwnd);
                     Some(LRESULT(0))
                 }
+                }
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xffff) as u32 == 1 {
@@ -2364,7 +2687,18 @@ unsafe extern "system" fn editor_wnd_proc(
                         let scale = s.dpi.max(96) as f32 / 96.0;
                         let xd = pt.x as f32 / scale;
                         let yd = pt.y as f32 / scale;
-                        if let Some(hit) = s.hit_test_toolbar(xd, yd) {
+                        if let Some(pop_hit) = s.hit_test_stroke_popover(xd, yd) {
+                            match pop_hit {
+                                StrokePopoverItem::Background => IDC_ARROW,
+                                StrokePopoverItem::Decrement if s.stroke_px <= MIN_STROKE_PX => {
+                                    IDC_ARROW
+                                }
+                                StrokePopoverItem::Increment if s.stroke_px >= MAX_STROKE_PX => {
+                                    IDC_ARROW
+                                }
+                                _ => IDC_HAND,
+                            }
+                        } else if let Some(hit) = s.hit_test_toolbar(xd, yd) {
                             if s.is_item_enabled(hit) {
                                 IDC_HAND
                             } else {
@@ -2392,7 +2726,9 @@ unsafe extern "system" fn editor_wnd_proc(
             }
             WM_MOUSELEAVE => {
                 let mut s = slot_rc.borrow_mut();
-                if s.hover_item.take().is_some() {
+                let changed =
+                    s.hover_item.take().is_some() || s.hover_popover.take().is_some();
+                if changed {
                     let _ = s.render();
                 }
                 Some(LRESULT(0))
@@ -2413,6 +2749,11 @@ unsafe extern "system" fn editor_wnd_proc(
                         y: pt_unclamped.y.clamp(0.0, s.doc.base_image.height as f32),
                     };
                     let mut updated_pan = false;
+                    let slider_px = if matches!(s.drag, Some(DragDraft::StrokeSlider { .. })) {
+                        Some(s.stroke_from_slider_x(x_dip))
+                    } else {
+                        None
+                    };
                     if let Some(ref mut draft) = s.drag {
                         match draft {
                             DragDraft::TwoPoint { end, .. } => *end = pt_clamped,
@@ -2454,7 +2795,19 @@ unsafe extern "system" fn editor_wnd_proc(
                                 s.pan_dip = next_pan;
                                 updated_pan = true;
                             }
+                            DragDraft::StrokeSlider {
+                                before_selected,
+                                current_selected,
+                            } => {
+                                if let Some(px) = slider_px {
+                                    *current_selected =
+                                        before_selected.as_ref().map(|ann| ann.with_stroke_px(px));
+                                }
+                            }
                         }
+                    }
+                    if let Some(px) = slider_px {
+                        s.stroke_px = px;
                     }
                     if updated_pan {
                         sync_active_edit_geometry(&mut s);
@@ -2468,11 +2821,22 @@ unsafe extern "system" fn editor_wnd_proc(
                         dwHoverTime: 0,
                     };
                     let _ = TrackMouseEvent(&mut tme);
-                    let hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
-                    let mut s = slot_rc.borrow_mut();
-                    if hit != s.hover_item {
-                        s.hover_item = hit;
-                        let _ = s.render();
+                    let pop_hit = slot_rc.borrow().hit_test_stroke_popover(x_dip, y_dip);
+                    if pop_hit.is_some() {
+                        let mut s = slot_rc.borrow_mut();
+                        if s.hover_popover != pop_hit || s.hover_item.is_some() {
+                            s.hover_popover = pop_hit;
+                            s.hover_item = None;
+                            let _ = s.render();
+                        }
+                    } else {
+                        let hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
+                        let mut s = slot_rc.borrow_mut();
+                        if hit != s.hover_item || s.hover_popover.is_some() {
+                            s.hover_item = hit;
+                            s.hover_popover = None;
+                            let _ = s.render();
+                        }
                     }
                 }
                 Some(LRESULT(0))
@@ -2545,17 +2909,9 @@ fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
                 }
             }
         }
-        ToolbarItem::Stroke(px) => {
-            s.stroke_px = f32::from(px);
-            let stroke = s.stroke_px;
-            if let Some(sel_id) = s.selected_id {
-                if let Some(before) = s.doc.annotations.iter().find(|a| a.id() == sel_id).cloned() {
-                    let after = before.with_stroke_px(stroke);
-                    if after != before {
-                        s.apply_command(EditCommand::ReplaceAnnotation { before, after });
-                    }
-                }
-            }
+        ToolbarItem::StrokeTrigger => {
+            s.stroke_popover_open = !s.stroke_popover_open;
+            s.hover_popover = None;
         }
         ToolbarItem::ToggleRedactionStyle => {
             let next = match s.redaction_preset {
@@ -2615,6 +2971,15 @@ fn commit_drag_draft(s: &mut EditorSlot, draft: DragDraft) {
             }
         }
         DragDraft::Pan { .. } => {}
+        DragDraft::StrokeSlider {
+            before_selected: Some(before),
+            current_selected: Some(after),
+        } => {
+            if after != before {
+                s.apply_command(EditCommand::ReplaceAnnotation { before, after });
+            }
+        }
+        DragDraft::StrokeSlider { .. } => {}
         DragDraft::TwoPoint { tool, start, end } => {
             let dx = (end.x - start.x).abs();
             let dy = (end.y - start.y).abs();
@@ -2688,7 +3053,7 @@ fn commit_drag_draft(s: &mut EditorSlot, draft: DragDraft) {
                 s.apply_command(EditCommand::AddAnnotation(Annotation::Highlighter {
                     id: AnnotationId::new_v7(),
                     points,
-                    stroke_px: (stroke * 3.8).max(16.0),
+                    stroke_px: highlighter_stroke_from_base(stroke),
                     color: ColorRgba8::new(color.r, color.g, color.b, 110),
                 }));
             } else {
@@ -2806,6 +3171,13 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
         k if k == VK_ESCAPE.0 => {
             if s.drag.is_some() {
                 s.drag = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let _ = s.render();
+            } else if s.stroke_popover_open {
+                s.stroke_popover_open = false;
+                s.hover_popover = None;
                 let _ = s.render();
             } else if s.selected_id.is_some() {
                 s.selected_id = None;
@@ -2813,6 +3185,16 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
             } else {
                 s.pending_events.push(EditorEvent::RequestClose);
             }
+            Some(LRESULT(0))
+        }
+        k if !ctrl_down && k == VK_OEM_4.0 => {
+            s.adjust_stroke_px(-STROKE_STEP_PX);
+            let _ = s.render();
+            Some(LRESULT(0))
+        }
+        k if !ctrl_down && k == VK_OEM_6.0 => {
+            s.adjust_stroke_px(STROKE_STEP_PX);
+            let _ = s.render();
             Some(LRESULT(0))
         }
         k if k == VK_DELETE.0 || k == VK_BACK.0 => {
@@ -3064,6 +3446,400 @@ fn sync_active_edit_geometry(s: &mut EditorSlot) {
             }
         }
     }
+}
+
+fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn format_stroke_px(px: f32) -> String {
+    if (px - px.round()).abs() < 0.05 {
+        format!("{} px", px.round() as i32)
+    } else {
+        format!("{px:.1} px")
+    }
+}
+
+fn format_stroke_short(px: f32) -> String {
+    if (px - px.round()).abs() < 0.05 {
+        format!("{}", px.round() as i32)
+    } else {
+        format!("{px:.1}")
+    }
+}
+
+fn create_round_stroke(dc: &ID2D1DeviceContext) -> Result<ID2D1StrokeStyle, CoreError> {
+    let factory: ID2D1Factory = unsafe {
+        dc.GetFactory()
+            .map_err(|e| CoreError::DeviceLost(format!("editor GetFactory: {e:?}")))?
+    };
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        dashCap: D2D1_CAP_STYLE_FLAT,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        miterLimit: 4.0,
+        dashStyle: D2D1_DASH_STYLE_SOLID,
+        dashOffset: 0.0,
+    };
+    unsafe {
+        factory
+            .CreateStrokeStyle(&props, None)
+            .map_err(|e| CoreError::DeviceLost(format!("editor CreateStrokeStyle: {e:?}")))
+    }
+}
+
+fn draw_stroke_popover(
+    dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    slot: &EditorSlot,
+    layout: &StrokePopoverLayout,
+) -> Result<(), CoreError> {
+    draw_soft_shadow(dc, layout.panel, 12.0, 12.0)?;
+    draw_glass_panel(
+        dc,
+        layout.panel,
+        12.0,
+        COLOR_BG_ELEVATED,
+        COLOR_BORDER_STRONG,
+    )?;
+
+    let title_fmt = create_text_format(
+        dwrite,
+        12.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
+    let center_fmt = create_text_format(
+        dwrite,
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
+    let pill_fmt = create_text_format(
+        dwrite,
+        10.5,
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
+
+    let text_primary = create_brush(dc, COLOR_TEXT_PRIMARY)?;
+    let text_secondary = create_brush(dc, COLOR_TEXT_SECONDARY)?;
+    let text_disabled = create_brush(dc, COLOR_TEXT_DISABLED)?;
+    let surface_brush = create_brush(dc, COLOR_BG_SURFACE_SOLID)?;
+    let canvas_brush = create_brush(dc, COLOR_CANVAS_BG)?;
+    let ghost_hover = create_brush(dc, COLOR_GHOST_HOVER)?;
+    let border_subtle = create_brush(dc, COLOR_BORDER_SUBTLE)?;
+    let border_strong = create_brush(dc, COLOR_BORDER_STRONG)?;
+    let accent_brush = create_brush(dc, COLOR_ACCENT)?;
+    let accent_bright = create_brush(dc, COLOR_ACCENT_BRIGHT)?;
+    let accent_tint = create_brush(dc, COLOR_ACCENT_TINT)?;
+    let accent_border = create_brush(dc, COLOR_ACCENT_BORDER)?;
+    let round_style = create_round_stroke(dc)?;
+
+    // Header: label + [ - ] [ value ] [ + ]
+    draw_aligned_text(
+        dc,
+        dwrite,
+        "Grosor",
+        &title_fmt,
+        D2D_RECT_F {
+            left: layout.panel.left + 14.0,
+            top: layout.dec_btn.top,
+            right: layout.dec_btn.left - 6.0,
+            bottom: layout.dec_btn.bottom,
+        },
+        &text_primary,
+    );
+
+    let can_dec = slot.stroke_px > MIN_STROKE_PX + 0.01;
+    let can_inc = slot.stroke_px < MAX_STROKE_PX - 0.01;
+    for (btn_rect, item, enabled, sym) in [
+        (layout.dec_btn, StrokePopoverItem::Decrement, can_dec, "−"),
+        (layout.inc_btn, StrokePopoverItem::Increment, can_inc, "+"),
+    ] {
+        let hovered = enabled && slot.hover_popover == Some(item);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: btn_rect,
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        unsafe {
+            dc.FillRoundedRectangle(
+                &rr,
+                if hovered {
+                    &ghost_hover
+                } else {
+                    &surface_brush
+                },
+            );
+            dc.DrawRoundedRectangle(
+                &rr,
+                if hovered {
+                    &border_strong
+                } else {
+                    &border_subtle
+                },
+                1.0,
+                None,
+            );
+        }
+        draw_aligned_text(
+            dc,
+            dwrite,
+            sym,
+            &center_fmt,
+            btn_rect,
+            if !enabled {
+                &text_disabled
+            } else if hovered {
+                &text_primary
+            } else {
+                &text_secondary
+            },
+        );
+    }
+
+    let val_rr = D2D1_ROUNDED_RECT {
+        rect: layout.value_rect,
+        radiusX: 6.0,
+        radiusY: 6.0,
+    };
+    unsafe {
+        dc.FillRoundedRectangle(&val_rr, &canvas_brush);
+        dc.DrawRoundedRectangle(&val_rr, &border_subtle, 1.0, None);
+    }
+    let val_str = format_stroke_px(slot.stroke_px);
+    draw_aligned_text(
+        dc,
+        dwrite,
+        &val_str,
+        &center_fmt,
+        layout.value_rect,
+        &text_primary,
+    );
+
+    // Live 1:1 stroke preview well
+    let preview_rr = D2D1_ROUNDED_RECT {
+        rect: layout.preview_rect,
+        radiusX: 7.0,
+        radiusY: 7.0,
+    };
+    unsafe {
+        dc.FillRoundedRectangle(&preview_rr, &canvas_brush);
+        dc.DrawRoundedRectangle(&preview_rr, &border_subtle, 1.0, None);
+    }
+    let py = (layout.preview_rect.top + layout.preview_rect.bottom) * 0.5;
+    let p_start = D2D_POINT_2F {
+        x: layout.preview_rect.left + 16.0,
+        y: py,
+    };
+    let p_end = D2D_POINT_2F {
+        x: layout.preview_rect.right - 16.0,
+        y: py,
+    };
+    let shadow_brush = create_brush(
+        dc,
+        D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.28,
+        },
+    )?;
+    let key_brush = create_brush(
+        dc,
+        D2D1_COLOR_F {
+            r: 0.04,
+            g: 0.05,
+            b: 0.07,
+            a: 0.45,
+        },
+    )?;
+    let pal = PALETTE[slot.color_idx];
+    let stroke_brush = create_brush(
+        dc,
+        D2D1_COLOR_F {
+            r: f32::from(pal.r) / 255.0,
+            g: f32::from(pal.g) / 255.0,
+            b: f32::from(pal.b) / 255.0,
+            a: 1.0,
+        },
+    )?;
+    unsafe {
+        dc.DrawLine(
+            D2D_POINT_2F {
+                x: p_start.x,
+                y: p_start.y + 1.4,
+            },
+            D2D_POINT_2F {
+                x: p_end.x,
+                y: p_end.y + 1.4,
+            },
+            &shadow_brush,
+            slot.stroke_px + 2.0,
+            &round_style,
+        );
+        dc.DrawLine(
+            p_start,
+            p_end,
+            &key_brush,
+            slot.stroke_px + 1.2,
+            &round_style,
+        );
+        dc.DrawLine(p_start, p_end, &stroke_brush, slot.stroke_px, &round_style);
+    }
+
+    // Continuous slider track + ticks + elevated macOS knob
+    let span = (layout.track_right - layout.track_left).max(1.0);
+    let t = ((slot.stroke_px - MIN_STROKE_PX) / (MAX_STROKE_PX - MIN_STROKE_PX)).clamp(0.0, 1.0);
+    let thumb_x = layout.track_left + t * span;
+    let track_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: layout.track_left,
+            top: layout.track_cy - 2.0,
+            right: layout.track_right,
+            bottom: layout.track_cy + 2.0,
+        },
+        radiusX: 2.0,
+        radiusY: 2.0,
+    };
+    let fill_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: layout.track_left,
+            top: layout.track_cy - 2.0,
+            right: thumb_x.max(layout.track_left + 4.0),
+            bottom: layout.track_cy + 2.0,
+        },
+        radiusX: 2.0,
+        radiusY: 2.0,
+    };
+    unsafe {
+        dc.FillRoundedRectangle(&track_rr, &canvas_brush);
+        dc.DrawRoundedRectangle(&track_rr, &border_subtle, 1.0, None);
+        dc.FillRoundedRectangle(&fill_rr, &accent_brush);
+    }
+
+    for &tick_val in &STROKE_PRESETS {
+        let tt = ((tick_val - MIN_STROKE_PX) / (MAX_STROKE_PX - MIN_STROKE_PX)).clamp(0.0, 1.0);
+        let tx = layout.track_left + tt * span;
+        unsafe {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: tx,
+                        y: layout.track_cy + 6.5,
+                    },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                },
+                &border_strong,
+            );
+        }
+    }
+
+    let slider_active = slot.hover_popover == Some(StrokePopoverItem::Slider)
+        || matches!(slot.drag, Some(DragDraft::StrokeSlider { .. }));
+    let knob_r = if slider_active { 7.2 } else { 6.5 };
+    unsafe {
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: thumb_x,
+                    y: layout.track_cy + 1.2,
+                },
+                radiusX: knob_r + 1.5,
+                radiusY: knob_r + 1.5,
+            },
+            &shadow_brush,
+        );
+        let knob = D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: thumb_x,
+                y: layout.track_cy,
+            },
+            radiusX: knob_r,
+            radiusY: knob_r,
+        };
+        dc.FillEllipse(&knob, &text_primary);
+        dc.DrawEllipse(
+            &knob,
+            if slider_active {
+                &accent_bright
+            } else {
+                &border_strong
+            },
+            1.5,
+            None,
+        );
+    }
+
+    // 5 quick preset pills
+    for (idx, &(preset_val, pill_rect)) in layout.presets.iter().enumerate() {
+        let active = (slot.stroke_px - preset_val).abs() < 0.05;
+        let hovered = slot.hover_popover == Some(StrokePopoverItem::Preset(idx));
+        let rr = D2D1_ROUNDED_RECT {
+            rect: pill_rect,
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        unsafe {
+            if active {
+                dc.FillRoundedRectangle(&rr, &accent_tint);
+                dc.DrawRoundedRectangle(&rr, &accent_border, 1.0, None);
+            } else if hovered {
+                dc.FillRoundedRectangle(&rr, &ghost_hover);
+                dc.DrawRoundedRectangle(&rr, &border_subtle, 1.0, None);
+            } else {
+                dc.FillRoundedRectangle(&rr, &surface_brush);
+                dc.DrawRoundedRectangle(&rr, &border_subtle, 1.0, None);
+            }
+        }
+        let dot_r = (0.9 + preset_val * 0.42).clamp(1.2, 4.0);
+        let cx = (pill_rect.left + pill_rect.right) * 0.5;
+        let dot_y = pill_rect.top + 9.0;
+        unsafe {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: dot_y },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                if active {
+                    &accent_bright
+                } else if hovered {
+                    &text_primary
+                } else {
+                    &text_secondary
+                },
+            );
+        }
+        let short_lbl = format_stroke_short(preset_val);
+        draw_aligned_text(
+            dc,
+            dwrite,
+            &short_lbl,
+            &pill_fmt,
+            D2D_RECT_F {
+                left: pill_rect.left,
+                top: pill_rect.top + 14.0,
+                right: pill_rect.right,
+                bottom: pill_rect.bottom - 1.0,
+            },
+            if active {
+                &accent_bright
+            } else if hovered {
+                &text_primary
+            } else {
+                &text_secondary
+            },
+        );
+    }
+
+    Ok(())
 }
 
 #[allow(dead_code)]

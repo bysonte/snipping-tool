@@ -37,6 +37,32 @@ impl ColorRgba8 {
     }
 }
 
+pub const MIN_STROKE_PX: f32 = 1.0;
+pub const MAX_STROKE_PX: f32 = 10.0;
+pub const STROKE_STEP_PX: f32 = 0.5;
+pub const DEFAULT_STROKE_PX: f32 = 2.5;
+
+pub fn clamp_snap_stroke_px(px: f32) -> f32 {
+    let clamped = px.clamp(MIN_STROKE_PX, MAX_STROKE_PX);
+    (clamped / STROKE_STEP_PX).round() * STROKE_STEP_PX
+}
+
+pub fn highlighter_stroke_from_base(stroke_px: f32) -> f32 {
+    (stroke_px * 3.6 + 5.0).clamp(8.0, 42.0)
+}
+
+pub fn step_badge_radius_from_stroke(stroke_px: f32) -> f32 {
+    (9.0 + stroke_px * 1.35).clamp(10.0, 23.0)
+}
+
+pub fn text_font_size_from_stroke(stroke_px: f32) -> f32 {
+    (12.0 + stroke_px * 1.8).clamp(13.0, 30.0)
+}
+
+pub fn text_bg_for_color(color: ColorRgba8) -> TextBgStyle {
+    TextBgStyle::Outline(color)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextBgStyle {
     None,
@@ -486,12 +512,7 @@ impl Annotation {
         let mut out = self.clone();
         match &mut out {
             Self::Text { bg, .. } => {
-                *bg = TextBgStyle::Pill(ColorRgba8::new(
-                    (color.r / 4).max(12),
-                    (color.g / 4).max(16),
-                    (color.b / 4).max(24),
-                    225,
-                ));
+                *bg = text_bg_for_color(color);
             }
             Self::Arrow { color: c, .. }
             | Self::Shape { color: c, .. }
@@ -508,18 +529,21 @@ impl Annotation {
 
     pub fn with_stroke_px(&self, stroke_px: f32) -> Self {
         let mut out = self.clone();
+        let s_px = clamp_snap_stroke_px(stroke_px);
         match &mut out {
-            Self::Text { .. } => {}
+            Self::Text { font_size_px, .. } => {
+                *font_size_px = text_font_size_from_stroke(s_px);
+            }
             Self::Arrow { stroke_px: s, .. }
             | Self::Shape { stroke_px: s, .. }
             | Self::Freehand { stroke_px: s, .. } => {
-                *s = stroke_px;
+                *s = s_px;
             }
             Self::Highlighter { stroke_px: s, .. } => {
-                *s = (stroke_px * 3.8).max(16.0);
+                *s = highlighter_stroke_from_base(s_px);
             }
             Self::StepBadge { radius_px, .. } => {
-                *radius_px = (11.0 + stroke_px * 0.8).max(13.0);
+                *radius_px = step_badge_radius_from_stroke(s_px);
             }
         }
         out

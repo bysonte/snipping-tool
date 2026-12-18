@@ -1,21 +1,21 @@
-use std::f32::consts::PI;
-
 use snip_core::document::{
     Annotation, ColorRgba8, Document, PointF, RectF, ShapeKind, TextBgStyle,
 };
 use snip_core::ports::CoreError;
 use windows::core::{w, Interface, HSTRING};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STRETCH_NORMAL,
@@ -117,6 +117,7 @@ pub fn render_document(
             .map_err(|e| CoreError::DeviceLost(format!("dc.GetFactory failed: {e:?}")))?
     };
     let round_stroke = create_round_stroke_style(&factory)?;
+    let miter_stroke = create_miter_stroke_style(&factory)?;
 
     // 1. BaseImage
     unsafe {
@@ -166,14 +167,10 @@ pub fn render_document(
                         c.a = 110;
                     }
                     let brush = make_brush(dc, c)?;
-                    draw_polyline(
-                        dc,
-                        &factory,
-                        points,
-                        &brush,
-                        stroke_px.max(6.0),
-                        &round_stroke,
-                    )?;
+                    let geom = build_smooth_polyline(&factory, points)?;
+                    unsafe {
+                        dc.DrawGeometry(&geom, &brush, stroke_px.max(6.0), &round_stroke);
+                    }
                 }
             }
             Annotation::Freehand {
@@ -183,15 +180,28 @@ pub fn render_document(
                 ..
             } => {
                 if points.len() >= 2 {
-                    let brush = make_brush(dc, *color)?;
-                    draw_polyline(
-                        dc,
-                        &factory,
-                        points,
-                        &brush,
-                        stroke_px.max(1.5),
-                        &round_stroke,
-                    )?;
+                    let w = stroke_px.max(1.0);
+                    let geom = build_smooth_polyline(&factory, points)?;
+                    for (dy, extra_w, alpha) in stroke_shadow_layers(w) {
+                        let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+                        with_doc_offset(dc, 0.0, dy, || {
+                            unsafe {
+                                dc.DrawGeometry(&geom, &shadow_brush, w + extra_w, &round_stroke);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    let key_brush = make_brush(dc, keyline_color(*color))?;
+                    let main_brush = make_brush(dc, *color)?;
+                    unsafe {
+                        dc.DrawGeometry(
+                            &geom,
+                            &key_brush,
+                            w + keyline_extra_width(w),
+                            &round_stroke,
+                        );
+                        dc.DrawGeometry(&geom, &main_brush, w, &round_stroke);
+                    }
                 }
             }
             Annotation::Shape {
@@ -202,7 +212,16 @@ pub fn render_document(
                 color,
                 ..
             } => {
-                draw_shape(dc, *kind, *bounds, *stroke_px, *fill, *color, &round_stroke)?;
+                draw_shape(
+                    dc,
+                    *kind,
+                    *bounds,
+                    *stroke_px,
+                    *fill,
+                    *color,
+                    &round_stroke,
+                    &miter_stroke,
+                )?;
             }
             Annotation::Arrow {
                 start,
@@ -218,7 +237,7 @@ pub fn render_document(
                     *end,
                     *stroke_px,
                     *color,
-                    &round_stroke,
+                    &miter_stroke,
                 )?;
             }
             Annotation::StepBadge {
@@ -326,14 +345,78 @@ fn create_round_stroke_style(factory: &ID2D1Factory) -> Result<ID2D1StrokeStyle,
     }
 }
 
-fn draw_polyline(
-    dc: &ID2D1DeviceContext,
+fn create_miter_stroke_style(factory: &ID2D1Factory) -> Result<ID2D1StrokeStyle, CoreError> {
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_FLAT,
+        endCap: D2D1_CAP_STYLE_FLAT,
+        dashCap: D2D1_CAP_STYLE_FLAT,
+        lineJoin: D2D1_LINE_JOIN_MITER,
+        miterLimit: 4.0,
+        dashStyle: D2D1_DASH_STYLE_SOLID,
+        dashOffset: 0.0,
+    };
+    unsafe {
+        factory
+            .CreateStrokeStyle(&props, None)
+            .map_err(|e| CoreError::DeviceLost(format!("CreateStrokeStyle miter failed: {e:?}")))
+    }
+}
+
+fn with_doc_offset<F>(dc: &ID2D1DeviceContext, dx: f32, dy: f32, draw: F) -> Result<(), CoreError>
+where
+    F: FnOnce() -> Result<(), CoreError>,
+{
+    let mut orig = Matrix3x2::identity();
+    unsafe {
+        dc.GetTransform(&mut orig);
+    }
+    let shifted = Matrix3x2 {
+        M11: orig.M11,
+        M12: orig.M12,
+        M21: orig.M21,
+        M22: orig.M22,
+        M31: orig.M31 + dx * orig.M11 + dy * orig.M21,
+        M32: orig.M32 + dx * orig.M12 + dy * orig.M22,
+    };
+    unsafe {
+        dc.SetTransform(&shifted);
+    }
+    let res = draw();
+    unsafe {
+        dc.SetTransform(&orig);
+    }
+    res
+}
+
+fn color_luminance(c: ColorRgba8) -> f32 {
+    0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b)
+}
+
+fn keyline_color(c: ColorRgba8) -> ColorRgba8 {
+    if color_luminance(c) > 185.0 {
+        ColorRgba8::new(12, 16, 24, 122)
+    } else {
+        ColorRgba8::new(10, 12, 18, 96)
+    }
+}
+
+fn stroke_shadow_layers(stroke_px: f32) -> [(f32, f32, u8); 3] {
+    let s = (0.78 + stroke_px * 0.08).clamp(0.82, 1.35);
+    [
+        (2.6 * s, 3.8 * s, 14),
+        (1.6 * s, 2.1 * s, 28),
+        (0.8 * s, 0.9 * s, 44),
+    ]
+}
+
+fn keyline_extra_width(stroke_px: f32) -> f32 {
+    (0.95 + stroke_px * 0.07).clamp(1.0, 1.6)
+}
+
+fn build_smooth_polyline(
     factory: &ID2D1Factory,
     points: &[PointF],
-    brush: &ID2D1SolidColorBrush,
-    stroke_px: f32,
-    stroke_style: &ID2D1StrokeStyle,
-) -> Result<(), CoreError> {
+) -> Result<ID2D1PathGeometry, CoreError> {
     let geom: ID2D1PathGeometry = unsafe {
         factory
             .CreatePathGeometry()
@@ -351,19 +434,44 @@ fn draw_polyline(
             },
             D2D1_FIGURE_BEGIN_HOLLOW,
         );
-        let rest: Vec<D2D_POINT_2F> = points[1..]
-            .iter()
-            .map(|p| D2D_POINT_2F { x: p.x, y: p.y })
-            .collect();
-        sink.AddLines(&rest);
+        if points.len() == 2 {
+            sink.AddLine(D2D_POINT_2F {
+                x: points[1].x,
+                y: points[1].y,
+            });
+        } else {
+            let first_mid = D2D_POINT_2F {
+                x: (points[0].x + points[1].x) * 0.5,
+                y: (points[0].y + points[1].y) * 0.5,
+            };
+            sink.AddLine(first_mid);
+            for i in 1..(points.len() - 1) {
+                let mid = D2D_POINT_2F {
+                    x: (points[i].x + points[i + 1].x) * 0.5,
+                    y: (points[i].y + points[i + 1].y) * 0.5,
+                };
+                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: D2D_POINT_2F {
+                        x: points[i].x,
+                        y: points[i].y,
+                    },
+                    point2: mid,
+                });
+            }
+            let last = points[points.len() - 1];
+            sink.AddLine(D2D_POINT_2F {
+                x: last.x,
+                y: last.y,
+            });
+        }
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()
             .map_err(|e| CoreError::DeviceLost(format!("PathGeometry Close: {e:?}")))?;
-        dc.DrawGeometry(&geom, brush, stroke_px, stroke_style);
     }
-    Ok(())
+    Ok(geom)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_shape(
     dc: &ID2D1DeviceContext,
     kind: ShapeKind,
@@ -371,8 +479,12 @@ fn draw_shape(
     stroke_px: f32,
     fill: Option<ColorRgba8>,
     color: ColorRgba8,
-    stroke_style: &ID2D1StrokeStyle,
+    round_stroke: &ID2D1StrokeStyle,
+    miter_stroke: &ID2D1StrokeStyle,
 ) -> Result<(), CoreError> {
+    let w = stroke_px.max(1.0);
+    let key_extra = keyline_extra_width(w);
+    let key_brush = make_brush(dc, keyline_color(color))?;
     let stroke_brush = make_brush(dc, color)?;
     let fill_brush = fill.map(|c| make_brush(dc, c)).transpose()?;
     let l = bounds.left.min(bounds.right);
@@ -388,11 +500,21 @@ fn draw_shape(
                 right: r,
                 bottom: b,
             };
+            for (dy, extra_w, alpha) in stroke_shadow_layers(w) {
+                let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+                with_doc_offset(dc, 0.0, dy, || {
+                    unsafe {
+                        dc.DrawRectangle(&rect, &shadow_brush, w + extra_w, miter_stroke);
+                    }
+                    Ok(())
+                })?;
+            }
             unsafe {
                 if let Some(ref fb) = fill_brush {
                     dc.FillRectangle(&rect, fb);
                 }
-                dc.DrawRectangle(&rect, &stroke_brush, stroke_px.max(1.5), stroke_style);
+                dc.DrawRectangle(&rect, &key_brush, w + key_extra, miter_stroke);
+                dc.DrawRectangle(&rect, &stroke_brush, w, miter_stroke);
             }
         }
         ShapeKind::Ellipse => {
@@ -404,30 +526,121 @@ fn draw_shape(
                 radiusX: ((r - l) * 0.5).max(1.0),
                 radiusY: ((b - t) * 0.5).max(1.0),
             };
+            for (dy, extra_w, alpha) in stroke_shadow_layers(w) {
+                let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+                with_doc_offset(dc, 0.0, dy, || {
+                    unsafe {
+                        dc.DrawEllipse(&ellipse, &shadow_brush, w + extra_w, round_stroke);
+                    }
+                    Ok(())
+                })?;
+            }
             unsafe {
                 if let Some(ref fb) = fill_brush {
                     dc.FillEllipse(&ellipse, fb);
                 }
-                dc.DrawEllipse(&ellipse, &stroke_brush, stroke_px.max(1.5), stroke_style);
+                dc.DrawEllipse(&ellipse, &key_brush, w + key_extra, round_stroke);
+                dc.DrawEllipse(&ellipse, &stroke_brush, w, round_stroke);
             }
         }
-        ShapeKind::Line => unsafe {
-            dc.DrawLine(
-                D2D_POINT_2F {
-                    x: bounds.left,
-                    y: bounds.top,
-                },
-                D2D_POINT_2F {
-                    x: bounds.right,
-                    y: bounds.bottom,
-                },
-                &stroke_brush,
-                stroke_px.max(1.5),
-                stroke_style,
-            );
-        },
+        ShapeKind::Line => {
+            let p1 = D2D_POINT_2F {
+                x: bounds.left,
+                y: bounds.top,
+            };
+            let p2 = D2D_POINT_2F {
+                x: bounds.right,
+                y: bounds.bottom,
+            };
+            for (dy, extra_w, alpha) in stroke_shadow_layers(w) {
+                let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+                with_doc_offset(dc, 0.0, dy, || {
+                    unsafe {
+                        dc.DrawLine(p1, p2, &shadow_brush, w + extra_w, round_stroke);
+                    }
+                    Ok(())
+                })?;
+            }
+            unsafe {
+                dc.DrawLine(p1, p2, &key_brush, w + key_extra, round_stroke);
+                dc.DrawLine(p1, p2, &stroke_brush, w, round_stroke);
+            }
+        }
     }
     Ok(())
+}
+
+fn build_arrow_geometry(
+    factory: &ID2D1Factory,
+    start: PointF,
+    end: PointF,
+    w: f32,
+    expand_px: f32,
+) -> Result<ID2D1PathGeometry, CoreError> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+
+    let head_len = (6.0 + w * 2.5).clamp(8.5, 30.0).min(len * 0.68);
+    let neck_back = (head_len * 0.76).min(len * 0.60);
+
+    let tail_half_w = (w * 0.36).max(0.45) + expand_px;
+    let neck_half_w = (w * 0.52).max(0.60) + expand_px;
+    let head_half_w = (head_len * 0.44).max(w * 1.45) + expand_px * 1.15;
+
+    let neck_dist = (neck_back - expand_px * 0.35).max(0.0);
+    let wing_dist = head_len + expand_px * 0.75;
+
+    let pt = |x: f32, y: f32| D2D_POINT_2F { x, y };
+    let tail_a = pt(start.x + nx * tail_half_w, start.y + ny * tail_half_w);
+    let tail_b = pt(start.x - nx * tail_half_w, start.y - ny * tail_half_w);
+
+    let neck_cx = end.x - ux * neck_dist;
+    let neck_cy = end.y - uy * neck_dist;
+    let neck_a = pt(neck_cx + nx * neck_half_w, neck_cy + ny * neck_half_w);
+    let neck_b = pt(neck_cx - nx * neck_half_w, neck_cy - ny * neck_half_w);
+
+    let wing_cx = end.x - ux * wing_dist;
+    let wing_cy = end.y - uy * wing_dist;
+    let wing_a = pt(wing_cx + nx * head_half_w, wing_cy + ny * head_half_w);
+    let wing_b = pt(wing_cx - nx * head_half_w, wing_cy - ny * head_half_w);
+
+    let tip = pt(
+        end.x + ux * (expand_px * 1.3),
+        end.y + uy * (expand_px * 1.3),
+    );
+
+    let geom: ID2D1PathGeometry = unsafe {
+        factory
+            .CreatePathGeometry()
+            .map_err(|e| CoreError::DeviceLost(format!("CreatePathGeometry arrow: {e:?}")))?
+    };
+    let sink = unsafe {
+        geom.Open()
+            .map_err(|e| CoreError::DeviceLost(format!("Arrow Open: {e:?}")))?
+    };
+    unsafe {
+        sink.BeginFigure(tail_a, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&[neck_a, wing_a, tip, wing_b, neck_b, tail_b]);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: tail_a,
+            size: D2D_SIZE_F {
+                width: tail_half_w,
+                height: tail_half_w,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()
+            .map_err(|e| CoreError::DeviceLost(format!("Arrow Close: {e:?}")))?;
+    }
+    Ok(geom)
 }
 
 fn draw_arrow(
@@ -437,7 +650,7 @@ fn draw_arrow(
     end: PointF,
     stroke_px: f32,
     color: ColorRgba8,
-    stroke_style: &ID2D1StrokeStyle,
+    miter_stroke: &ID2D1StrokeStyle,
 ) -> Result<(), CoreError> {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
@@ -446,55 +659,25 @@ fn draw_arrow(
         return Ok(());
     }
 
-    let brush = make_brush(dc, color)?;
-    let head_len = (stroke_px * 3.8).clamp(11.0, 26.0).min(len * 0.65);
-    let angle = dy.atan2(dx);
-    let wing = 26.0 * (PI / 180.0);
+    let w = stroke_px.max(1.0);
+    let s = (0.78 + w * 0.08).clamp(0.82, 1.35);
+    for (dy_off, expand_px, alpha) in [(2.6 * s, 1.9 * s, 14), (1.6 * s, 1.0 * s, 28), (0.8 * s, 0.4 * s, 44)] {
+        let shadow_geom = build_arrow_geometry(factory, start, end, w, expand_px)?;
+        let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+        with_doc_offset(dc, 0.0, dy_off, || {
+            unsafe {
+                dc.FillGeometry(&shadow_geom, &shadow_brush, None);
+            }
+            Ok(())
+        })?;
+    }
 
-    let shaft_end = D2D_POINT_2F {
-        x: end.x - (head_len * 0.55) * angle.cos(),
-        y: end.y - (head_len * 0.55) * angle.sin(),
-    };
-    let left_pt = D2D_POINT_2F {
-        x: end.x - head_len * (angle - wing).cos(),
-        y: end.y - head_len * (angle - wing).sin(),
-    };
-    let right_pt = D2D_POINT_2F {
-        x: end.x - head_len * (angle + wing).cos(),
-        y: end.y - head_len * (angle + wing).sin(),
-    };
-
-    let head_geom: ID2D1PathGeometry = unsafe {
-        factory
-            .CreatePathGeometry()
-            .map_err(|e| CoreError::DeviceLost(format!("CreatePathGeometry arrow: {e:?}")))?
-    };
-    let sink = unsafe {
-        head_geom
-            .Open()
-            .map_err(|e| CoreError::DeviceLost(format!("Arrow Open: {e:?}")))?
-    };
+    let main_geom = build_arrow_geometry(factory, start, end, w, 0.0)?;
+    let key_brush = make_brush(dc, keyline_color(color))?;
+    let main_brush = make_brush(dc, color)?;
     unsafe {
-        sink.BeginFigure(
-            D2D_POINT_2F { x: end.x, y: end.y },
-            D2D1_FIGURE_BEGIN_FILLED,
-        );
-        sink.AddLines(&[left_pt, right_pt]);
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()
-            .map_err(|e| CoreError::DeviceLost(format!("Arrow Close: {e:?}")))?;
-
-        dc.DrawLine(
-            D2D_POINT_2F {
-                x: start.x,
-                y: start.y,
-            },
-            shaft_end,
-            &brush,
-            stroke_px.max(1.5),
-            stroke_style,
-        );
-        dc.FillGeometry(&head_geom, &brush, None);
+        dc.DrawGeometry(&main_geom, &key_brush, keyline_extra_width(w), miter_stroke);
+        dc.FillGeometry(&main_geom, &main_brush, None);
     }
     Ok(())
 }
@@ -507,19 +690,45 @@ fn draw_step_badge(
     color: ColorRgba8,
     step: u32,
 ) -> Result<(), CoreError> {
-    let r = radius_px.max(11.0);
-    let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 72))?;
+    let r = radius_px.max(9.0);
+    let rim_brush = make_brush(dc, ColorRgba8::new(8, 10, 16, 110))?;
     let fill_brush = make_brush(dc, color)?;
-    let border_brush = make_brush(dc, ColorRgba8::new(255, 255, 255, 245))?;
-    let text_brush = make_brush(dc, ColorRgba8::new(255, 255, 255, 255))?;
+    let border_brush = make_brush(dc, ColorRgba8::new(255, 255, 255, 248))?;
+    let border_w = (r * 0.14).clamp(1.5, 2.25);
 
-    let shadow_ellipse = D2D1_ELLIPSE {
+    let bright_bg = color_luminance(color) > 175.0;
+    let text_color = if bright_bg {
+        ColorRgba8::new(15, 23, 42, 255)
+    } else {
+        ColorRgba8::new(255, 255, 255, 255)
+    };
+    let text_brush = make_brush(dc, text_color)?;
+    let text_shadow_brush = (!bright_bg)
+        .then(|| make_brush(dc, ColorRgba8::new(0, 0, 0, 90)))
+        .transpose()?;
+
+    for (dy, dr, alpha) in [(3.0, 3.2, 18), (1.8, 1.8, 38), (0.9, 0.7, 62)] {
+        let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+        let shadow_ellipse = D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: center.x,
+                y: center.y + dy,
+            },
+            radiusX: r + dr,
+            radiusY: r + dr,
+        };
+        unsafe {
+            dc.FillEllipse(&shadow_ellipse, &shadow_brush);
+        }
+    }
+
+    let rim_ellipse = D2D1_ELLIPSE {
         point: D2D_POINT_2F {
             x: center.x,
-            y: center.y + 2.0,
+            y: center.y,
         },
-        radiusX: r + 1.5,
-        radiusY: r + 1.5,
+        radiusX: r + 1.0,
+        radiusY: r + 1.0,
     };
     let ellipse = D2D1_ELLIPSE {
         point: D2D_POINT_2F {
@@ -538,7 +747,7 @@ fn draw_step_badge(
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                (r * 1.05).max(11.0),
+                (r * 1.05).max(9.5),
                 w!("es-ES"),
             )
             .map_err(|e| CoreError::DeviceLost(format!("StepBadge CreateTextFormat: {e:?}")))?
@@ -554,9 +763,20 @@ fn draw_step_badge(
     };
 
     unsafe {
-        dc.FillEllipse(&shadow_ellipse, &shadow_brush);
+        dc.FillEllipse(&rim_ellipse, &rim_brush);
         dc.FillEllipse(&ellipse, &fill_brush);
-        dc.DrawEllipse(&ellipse, &border_brush, 2.0, None);
+        dc.DrawEllipse(&ellipse, &border_brush, border_w, None);
+        if let Some(ref ts_brush) = text_shadow_brush {
+            dc.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: center.x - r,
+                    y: center.y - r + 0.75,
+                },
+                &layout,
+                ts_brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
         dc.DrawTextLayout(
             D2D_POINT_2F {
                 x: center.x - r,
@@ -595,8 +815,9 @@ fn draw_text_annotation(
             .GetMetrics(&mut metrics)
             .map_err(|e| CoreError::DeviceLost(format!("GetMetrics text: {e:?}")))?;
     }
-    let pad_x = 10.0f32;
-    let pad_y = 5.0f32;
+    let pad_x = 11.0f32;
+    let pad_y = 6.0f32;
+    let corner_r = 8.0f32;
     let box_rect = D2D_RECT_F {
         left: rect.left,
         top: rect.top,
@@ -604,54 +825,128 @@ fn draw_text_annotation(
         bottom: rect.top + metrics.height.max(font_size_px) + pad_y * 2.0,
     };
 
-    match bg {
-        TextBgStyle::None => {}
-        TextBgStyle::Pill(c) => {
-            let bg_brush = make_brush(dc, c)?;
+    let draw_box_shadow_and_hairline = |dc: &ID2D1DeviceContext| -> Result<(), CoreError> {
+        for (pad, dy, alpha) in [(4.5f32, 3.0f32, 16u8), (2.5, 1.8, 34), (1.0, 0.8, 54)] {
+            let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+            let sr = D2D_RECT_F {
+                left: box_rect.left - pad,
+                top: box_rect.top - pad * 0.3 + dy,
+                right: box_rect.right + pad,
+                bottom: box_rect.bottom + pad * 0.7 + dy,
+            };
             unsafe {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: box_rect,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
+                        rect: sr,
+                        radiusX: corner_r + pad * 0.45,
+                        radiusY: corner_r + pad * 0.45,
                     },
-                    &bg_brush,
+                    &shadow_brush,
+                );
+            }
+        }
+        let hairline = make_brush(dc, ColorRgba8::new(0, 0, 0, 115))?;
+        let hr = D2D_RECT_F {
+            left: box_rect.left - 0.5,
+            top: box_rect.top - 0.5,
+            right: box_rect.right + 0.5,
+            bottom: box_rect.bottom + 0.5,
+        };
+        unsafe {
+            dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: hr,
+                    radiusX: corner_r + 0.5,
+                    radiusY: corner_r + 0.5,
+                },
+                &hairline,
+                1.0,
+                None,
+            );
+        }
+        Ok(())
+    };
+
+    let text_brush = make_brush(dc, color)?;
+    let origin = D2D_POINT_2F {
+        x: rect.left + pad_x,
+        y: rect.top + pad_y,
+    };
+
+    match bg {
+        TextBgStyle::None => {
+            for (dy, alpha) in [(1.8f32, 60u8), (0.9, 135)] {
+                let ts_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+                unsafe {
+                    dc.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: origin.x,
+                            y: origin.y + dy,
+                        },
+                        &layout,
+                        &ts_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            }
+        }
+        TextBgStyle::Pill(c) => {
+            draw_box_shadow_and_hairline(dc)?;
+            let bg_brush = make_brush(dc, c)?;
+            let inner_rim = make_brush(dc, ColorRgba8::new(255, 255, 255, 58))?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: box_rect,
+                radiusX: corner_r,
+                radiusY: corner_r,
+            };
+            unsafe {
+                dc.FillRoundedRectangle(&rr, &bg_brush);
+                dc.DrawRoundedRectangle(&rr, &inner_rim, 1.0, None);
+            }
+            let ts_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 95))?;
+            unsafe {
+                dc.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: origin.x,
+                        y: origin.y + 0.75,
+                    },
+                    &layout,
+                    &ts_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
             }
         }
         TextBgStyle::Outline(c) => {
-            let fill = make_brush(dc, ColorRgba8::new(20, 21, 24, 232))?;
+            draw_box_shadow_and_hairline(dc)?;
+            let fill = make_brush(dc, ColorRgba8::new(16, 18, 24, 242))?;
             let border = make_brush(dc, c)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: box_rect,
+                radiusX: corner_r,
+                radiusY: corner_r,
+            };
             unsafe {
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: box_rect,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
+                dc.FillRoundedRectangle(&rr, &fill);
+                dc.DrawRoundedRectangle(&rr, &border, 1.75, None);
+            }
+            let ts_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 95))?;
+            unsafe {
+                dc.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: origin.x,
+                        y: origin.y + 0.75,
                     },
-                    &fill,
-                );
-                dc.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: box_rect,
-                        radiusX: 7.0,
-                        radiusY: 7.0,
-                    },
-                    &border,
-                    1.5,
-                    None,
+                    &layout,
+                    &ts_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
             }
         }
     }
 
-    let text_brush = make_brush(dc, color)?;
     unsafe {
         dc.DrawTextLayout(
-            D2D_POINT_2F {
-                x: rect.left + pad_x,
-                y: rect.top + pad_y,
-            },
+            origin,
             &layout,
             &text_brush,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,

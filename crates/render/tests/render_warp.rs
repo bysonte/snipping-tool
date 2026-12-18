@@ -246,3 +246,111 @@ fn offscreen_renderer_rasterize_resize_and_teardown() {
     assert!(!renderer.is_active());
     assert_eq!(renderer.backend_name(), "inactive");
 }
+
+#[test]
+fn thin_stroke_and_elevation_shadows_render_distinctly_on_white() {
+    let dev = RenderDevice::new_warp().expect("WARP");
+    let dc = dev.create_context().expect("dc");
+    let dwrite = dev.dwrite().expect("dwrite");
+
+    let count_non_white = |stroke_px: f32| -> usize {
+        let base = Arc::new(RgbaBuffer::new_checked(160, 60, vec![255u8; 160 * 60 * 4]).unwrap());
+        let mut doc = Document::new(CaptureId::new_v7(), base);
+        doc.annotations.push(Annotation::Shape {
+            id: AnnotationId::new_v7(),
+            kind: ShapeKind::Line,
+            bounds: RectF {
+                left: 20.0,
+                top: 25.0,
+                right: 140.0,
+                bottom: 25.0,
+            },
+            stroke_px,
+            fill: None,
+            color: ColorRgba8::new(239, 68, 68, 255),
+        });
+        let out = rasterize_document_offscreen(&dc, dwrite, &doc).expect("rasterize line");
+        out.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 252 || px[1] < 252 || px[2] < 252)
+            .count()
+    };
+
+    let thin_px = count_non_white(1.0);
+    let thick_px = count_non_white(5.0);
+    assert!(thin_px > 0);
+    assert!(thin_px < thick_px, "thin={thin_px} should be < thick={thick_px}");
+
+    let white_bg = Arc::new(RgbaBuffer::new_checked(240, 160, vec![255u8; 240 * 160 * 4]).unwrap());
+    let mut doc = Document::new(CaptureId::new_v7(), white_bg);
+    doc.annotations.push(Annotation::Shape {
+        id: AnnotationId::new_v7(),
+        kind: ShapeKind::Rect,
+        bounds: RectF {
+            left: 20.0,
+            top: 20.0,
+            right: 90.0,
+            bottom: 60.0,
+        },
+        stroke_px: 2.0,
+        fill: None,
+        color: ColorRgba8::new(59, 130, 246, 255),
+    });
+    doc.annotations.push(Annotation::Arrow {
+        id: AnnotationId::new_v7(),
+        start: PointF { x: 110.0, y: 40.0 },
+        end: PointF { x: 210.0, y: 40.0 },
+        stroke_px: 2.5,
+        color: ColorRgba8::new(239, 68, 68, 255),
+    });
+    doc.annotations.push(Annotation::Text {
+        id: AnnotationId::new_v7(),
+        rect: RectF {
+            left: 20.0,
+            top: 90.0,
+            right: 120.0,
+            bottom: 120.0,
+        },
+        content: "Etiqueta".into(),
+        font_size_px: 15.0,
+        color: ColorRgba8::new(255, 255, 255, 255),
+        bg: TextBgStyle::Outline(ColorRgba8::new(59, 130, 246, 255)),
+    });
+    doc.annotations.push(Annotation::StepBadge {
+        id: AnnotationId::new_v7(),
+        center: PointF { x: 185.0, y: 110.0 },
+        radius_px: 12.0,
+        color: ColorRgba8::new(250, 204, 21, 255),
+    });
+
+    let out1 = rasterize_document_offscreen(&dc, dwrite, &doc).expect("rasterize shadows 1");
+    let out2 = rasterize_document_offscreen(&dc, dwrite, &doc).expect("rasterize shadows 2");
+    assert_eq!(out1, out2);
+
+    let px_at = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 240 + x) * 4;
+        [out1.bytes[i], out1.bytes[i + 1], out1.bytes[i + 2]]
+    };
+
+    // 8 px above the rect (x=55, y=10) stays pure white
+    assert_eq!(px_at(55, 10), [255, 255, 255]);
+    // 3 px below the rect bottom edge (x=55, y=63) has subtle neutral shadow
+    let rect_shadow = px_at(55, 63);
+    assert!(rect_shadow[0] < 255 && rect_shadow[0] > 150, "rect shadow: {rect_shadow:?}");
+
+    // 8 px above arrow shaft (x=150, y=30) stays pure white
+    assert_eq!(px_at(150, 30), [255, 255, 255]);
+    // 3 px below arrow shaft (x=150, y=43) has subtle shadow
+    let arrow_shadow = px_at(150, 43);
+    assert!(arrow_shadow[0] < 255 && arrow_shadow[0] > 150, "arrow shadow: {arrow_shadow:?}");
+
+    // 8 px above text pill (x=55, y=80) stays pure white
+    assert_eq!(px_at(55, 80), [255, 255, 255]);
+    // 3 px below text pill bottom casts subtle shadow (search around y=118..126)
+    let pill_shadow = (116..=126)
+        .map(|y| px_at(55, y))
+        .find(|rgb| rgb[0] < 255 && rgb[0] > 150 && rgb[0] == rgb[1] && rgb[1] == rgb[2]);
+    assert!(pill_shadow.is_some(), "expected subtle neutral shadow below text pill");
+}

@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use snip_core::commands::{CommandStack, EditCommand, MAX_UNDO_STEPS};
 use snip_core::document::{
-    Annotation, AnnotationId, CaptureId, ColorRgba8, Document, PointF, RectF, RedactionRegion,
-    RedactionStyle, ResizeHandle, RgbaBuffer, ShapeKind, TextBgStyle,
+    clamp_snap_stroke_px, highlighter_stroke_from_base, step_badge_radius_from_stroke,
+    text_bg_for_color, text_font_size_from_stroke, Annotation, AnnotationId, CaptureId, ColorRgba8,
+    Document, PointF, RectF, RedactionRegion, RedactionStyle, ResizeHandle, RgbaBuffer, ShapeKind,
+    TextBgStyle, MAX_STROKE_PX, MIN_STROKE_PX,
 };
 use snip_core::geometry::{
     plan_stitch, DpiScale, LogicalPoint, LogicalRect, MonitorDescriptor, MonitorId, PhysicalRect,
@@ -450,5 +452,112 @@ fn annotation_hit_test_translate_and_resize_handles() {
         assert!((radius_px - 24.0).abs() < 0.01);
     } else {
         panic!("expected StepBadge");
+    }
+}
+
+#[test]
+fn stroke_helpers_clamp_snap_and_update_all_annotations() {
+    assert_eq!(clamp_snap_stroke_px(0.2), MIN_STROKE_PX);
+    assert_eq!(clamp_snap_stroke_px(1.24), 1.0);
+    assert_eq!(clamp_snap_stroke_px(1.26), 1.5);
+    assert_eq!(clamp_snap_stroke_px(15.0), MAX_STROKE_PX);
+
+    let color = ColorRgba8::new(59, 130, 246, 255);
+    let arrow = Annotation::Arrow {
+        id: AnnotationId::new_v7(),
+        start: PointF { x: 0.0, y: 0.0 },
+        end: PointF { x: 50.0, y: 0.0 },
+        stroke_px: 3.0,
+        color,
+    };
+    let shape = Annotation::Shape {
+        id: AnnotationId::new_v7(),
+        kind: ShapeKind::Rect,
+        bounds: RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 60.0,
+            bottom: 40.0,
+        },
+        stroke_px: 3.0,
+        fill: None,
+        color,
+    };
+    let freehand = Annotation::Freehand {
+        id: AnnotationId::new_v7(),
+        points: vec![PointF { x: 0.0, y: 0.0 }, PointF { x: 20.0, y: 20.0 }],
+        stroke_px: 3.0,
+        color,
+    };
+    let highlighter = Annotation::Highlighter {
+        id: AnnotationId::new_v7(),
+        points: vec![PointF { x: 0.0, y: 0.0 }, PointF { x: 20.0, y: 0.0 }],
+        stroke_px: 16.0,
+        color: ColorRgba8::new(color.r, color.g, color.b, 110),
+    };
+    let badge = Annotation::StepBadge {
+        id: AnnotationId::new_v7(),
+        center: PointF { x: 30.0, y: 30.0 },
+        radius_px: 13.0,
+        color,
+    };
+    let text = Annotation::Text {
+        id: AnnotationId::new_v7(),
+        rect: RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 100.0,
+            bottom: 40.0,
+        },
+        content: "Note".into(),
+        font_size_px: 16.0,
+        color: ColorRgba8::new(255, 255, 255, 255),
+        bg: TextBgStyle::Pill(color),
+    };
+
+    for s in [1.0f32, 7.0f32] {
+        if let Annotation::Arrow { stroke_px, .. } = arrow.with_stroke_px(s) {
+            assert_eq!(stroke_px, s);
+        } else {
+            panic!("expected Arrow");
+        }
+        if let Annotation::Shape { stroke_px, .. } = shape.with_stroke_px(s) {
+            assert_eq!(stroke_px, s);
+        } else {
+            panic!("expected Shape");
+        }
+        if let Annotation::Freehand { stroke_px, .. } = freehand.with_stroke_px(s) {
+            assert_eq!(stroke_px, s);
+        } else {
+            panic!("expected Freehand");
+        }
+        if let Annotation::Highlighter { stroke_px, .. } = highlighter.with_stroke_px(s) {
+            assert_eq!(stroke_px, highlighter_stroke_from_base(s));
+            if s == 1.0 {
+                assert!(stroke_px < 16.0);
+            }
+        } else {
+            panic!("expected Highlighter");
+        }
+        if let Annotation::StepBadge { radius_px, .. } = badge.with_stroke_px(s) {
+            assert_eq!(radius_px, step_badge_radius_from_stroke(s));
+            if s == 1.0 {
+                assert!(radius_px < 13.0);
+            }
+        } else {
+            panic!("expected StepBadge");
+        }
+        if let Annotation::Text { font_size_px, .. } = text.with_stroke_px(s) {
+            assert_eq!(font_size_px, text_font_size_from_stroke(s));
+        } else {
+            panic!("expected Text");
+        }
+    }
+
+    if let Annotation::Text { bg, .. } = text.with_color(color) {
+        assert_eq!(bg, text_bg_for_color(color));
+        assert_eq!(bg, TextBgStyle::Outline(color));
+    } else {
+        panic!("expected Text");
     }
 }
