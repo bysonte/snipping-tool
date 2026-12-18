@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use snip_core::path_format::PathProfile;
@@ -10,7 +11,11 @@ use snip_storage::config::RedactionPreset;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, TRUE, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPV5HEADER, BI_BITFIELDS,
+    DIB_RGB_COLORS, HBITMAP, HDC,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -19,8 +24,9 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MB_YESNO, SW_SHOWNORMAL,
+    CreateIconIndirect, GetSystemMetrics, MessageBoxW, PostMessageW, SendMessageW, HICON,
+    ICONINFO, ICON_BIG, ICON_SMALL, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
+    MB_OK, MB_SETFOREGROUND, MB_YESNO, SM_CXICON, SM_CXSMICON, SW_SHOWNORMAL, WM_SETICON,
 };
 
 pub struct SingleInstanceGuard(HANDLE);
@@ -515,20 +521,21 @@ fn blend_rgba(dst: [f32; 4], src: [f32; 4], cov: f32) -> [f32; 4] {
     ]
 }
 
-fn build_tray_icon() -> Result<Icon, CoreError> {
-    let size = 32usize;
-    let mut rgba = Vec::with_capacity(size * size * 4);
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+pub fn render_app_icon_rgba(size: u32) -> Vec<u8> {
+    let s = size.max(16) as usize;
+    let scale = 32.0 / (s as f32);
+    let mut rgba = Vec::with_capacity(s * s * 4);
+    for y in 0..s {
+        for x in 0..s {
+            let px = (x as f32 + 0.5) * scale;
+            let py = (y as f32 + 0.5) * scale;
 
             let bg_d = sd_rounded_box(px, py, 16.0, 16.0, 14.0, 14.0, 6.5);
-            let bg_cov = (0.5 - bg_d).clamp(0.0, 1.0);
+            let bg_cov = (0.5 - bg_d / scale).clamp(0.0, 1.0);
             let mut col = [20.0, 21.0, 24.0, bg_cov];
 
             // Subtle 1px inner border
-            let border_cov = ((0.65 - (bg_d + 0.6).abs()).clamp(0.0, 1.0)) * bg_cov;
+            let border_cov = ((0.65 - (bg_d + 0.6).abs() / scale).clamp(0.0, 1.0)) * bg_cov;
             col = blend_rgba(col, [255.0, 255.0, 255.0, 0.16], border_cov);
 
             // Crisp viewfinder corners
@@ -541,14 +548,14 @@ fn build_tray_icon() -> Result<Icon, CoreError> {
             let d_br = sd_segment(px, py, 19.0, 24.0, 24.0, 24.0)
                 .min(sd_segment(px, py, 24.0, 24.0, 24.0, 19.0));
             let corner_d = d_tl.min(d_tr).min(d_bl).min(d_br) - 1.35;
-            let corner_cov = (0.5 - corner_d).clamp(0.0, 1.0);
+            let corner_cov = (0.5 - corner_d / scale).clamp(0.0, 1.0);
             col = blend_rgba(col, [244.0, 245.0, 247.0, 1.0], corner_cov);
 
             // Cobalt center accent dot with subtle glow
             let center_dist = ((px - 16.0).powi(2) + (py - 16.0).powi(2)).sqrt();
             let glow_cov = ((6.0 - center_dist) / 4.0).clamp(0.0, 1.0) * 0.32;
             col = blend_rgba(col, [96.0, 165.0, 250.0, 1.0], glow_cov);
-            let dot_cov = (3.4 - center_dist).clamp(0.0, 1.0);
+            let dot_cov = ((3.4 - center_dist) / scale.max(0.75)).clamp(0.0, 1.0);
             col = blend_rgba(col, [59.0, 130.0, 246.0, 1.0], dot_cov);
 
             rgba.push(col[0].round().clamp(0.0, 255.0) as u8);
@@ -557,6 +564,120 @@ fn build_tray_icon() -> Result<Icon, CoreError> {
             rgba.push((col[3] * 255.0).round().clamp(0.0, 255.0) as u8);
         }
     }
-    Icon::from_rgba(rgba, size as u32, size as u32)
+    rgba
+}
+
+fn build_tray_icon() -> Result<Icon, CoreError> {
+    let size = 32u32;
+    let rgba = render_app_icon_rgba(size);
+    Icon::from_rgba(rgba, size, size)
         .map_err(|e| CoreError::CaptureUnsupported(format!("Icon::from_rgba: {e}")))
+}
+
+pub fn create_app_hicon(size: u32) -> Result<HICON, CoreError> {
+    let s = size.max(16);
+    let rgba = render_app_icon_rgba(s);
+
+    let mut hdr = BITMAPV5HEADER {
+        bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: s as i32,
+        bV5Height: -(s as i32),
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5RedMask: 0x00FF_0000,
+        bV5GreenMask: 0x0000_FF00,
+        bV5BlueMask: 0x0000_00FF,
+        bV5AlphaMask: 0xFF00_0000,
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let color_bmp: HBITMAP = unsafe {
+        CreateDIBSection(
+            HDC::default(),
+            (&hdr as *const BITMAPV5HEADER).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        )
+        .map_err(|e| CoreError::CaptureUnsupported(format!("CreateDIBSection icon: {e:?}")))?
+    };
+
+    if bits_ptr.is_null() {
+        unsafe {
+            let _ = DeleteObject(color_bmp);
+        }
+        return Err(CoreError::CaptureUnsupported(
+            "CreateDIBSection icon returned null bits".into(),
+        ));
+    }
+
+    let px_count = (s * s) as usize;
+    let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), px_count * 4) };
+    for i in 0..px_count {
+        let src = &rgba[i * 4..i * 4 + 4];
+        dst[i * 4] = src[2];
+        dst[i * 4 + 1] = src[1];
+        dst[i * 4 + 2] = src[0];
+        dst[i * 4 + 3] = src[3];
+    }
+
+    let mask_bmp: HBITMAP = unsafe { CreateBitmap(s as i32, s as i32, 1, 1, None) };
+    if mask_bmp.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(color_bmp);
+        }
+        return Err(CoreError::CaptureUnsupported(
+            "CreateBitmap mask icon failed".into(),
+        ));
+    }
+
+    let info = ICONINFO {
+        fIcon: TRUE,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let hicon_res = unsafe { CreateIconIndirect(&info) };
+    unsafe {
+        let _ = DeleteObject(color_bmp);
+        let _ = DeleteObject(mask_bmp);
+    }
+    let _ = &mut hdr;
+    hicon_res.map_err(|e| CoreError::CaptureUnsupported(format!("CreateIconIndirect: {e:?}")))
+}
+
+pub fn app_window_icons() -> (HICON, HICON) {
+    static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    let &(big_raw, small_raw) = ICONS.get_or_init(|| {
+        let big_sz = unsafe { GetSystemMetrics(SM_CXICON) }.clamp(32, 64) as u32;
+        let small_sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 48) as u32;
+        let big = create_app_hicon(big_sz).unwrap_or_default();
+        let small = create_app_hicon(small_sz).unwrap_or_default();
+        (big.0 as isize, small.0 as isize)
+    });
+    (
+        HICON(big_raw as *mut c_void),
+        HICON(small_raw as *mut c_void),
+    )
+}
+
+pub fn apply_app_window_icon(hwnd: HWND) {
+    let (big, small) = app_window_icons();
+    unsafe {
+        if !big.is_invalid() {
+            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big.0 as isize));
+        }
+        if !small.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(small.0 as isize),
+            );
+        }
+    }
 }

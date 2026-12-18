@@ -925,6 +925,7 @@ impl HistoryWindow {
             .map_err(|e| CoreError::CaptureUnsupported(format!("CreateWindowExW history: {e:?}")))?
         };
         apply_modern_window_chrome(hwnd, true);
+        snip_platform_win::tray::apply_app_window_icon(hwnd);
 
         let mut client = RECT::default();
         unsafe {
@@ -1059,10 +1060,13 @@ fn register_history_class() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let (big_icon, small_icon) = snip_platform_win::tray::app_window_icons();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(history_wnd_proc),
             hInstance: hinstance,
+            hIcon: big_icon,
+            hIconSm: small_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: w!("SnipAppHistoryClass"),
             ..Default::default()

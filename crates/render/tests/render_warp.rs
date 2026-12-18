@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use snip_core::document::{
     Annotation, AnnotationId, CaptureId, ColorRgba8, Document, PointF, RectF, RedactionRegion,
-    RedactionStyle, RgbaBuffer, ShapeKind, TextBgStyle,
+    RedactionStyle, RgbaBuffer, ShapeKind, TextBgStyle, DEFAULT_TEXT_TRANSLUCENT_BG,
 };
 use snip_core::geometry::PhysicalRect;
 use snip_render::device::RenderDevice;
@@ -353,4 +353,35 @@ fn thin_stroke_and_elevation_shadows_render_distinctly_on_white() {
         .map(|y| px_at(55, y))
         .find(|rgb| rgb[0] < 255 && rgb[0] > 150 && rgb[0] == rgb[1] && rgb[1] == rgb[2]);
     assert!(pill_shadow.is_some(), "expected subtle neutral shadow below text pill");
+}
+
+#[test]
+fn translucent_text_backdrop_blends_subtly_over_bright_background() {
+    let dev = RenderDevice::new_warp().expect("WARP");
+    let dc = dev.create_context().expect("dc");
+    let dwrite = dev.dwrite().expect("dwrite");
+
+    let white_bg = Arc::new(RgbaBuffer::new_checked(200, 80, vec![255u8; 200 * 80 * 4]).unwrap());
+    let mut doc = Document::new(CaptureId::new_v7(), white_bg);
+    doc.annotations.push(Annotation::Text {
+        id: AnnotationId::new_v7(),
+        rect: RectF {
+            left: 20.0,
+            top: 20.0,
+            right: 160.0,
+            bottom: 52.0,
+        },
+        content: "   ".into(),
+        font_size_px: 16.0,
+        color: ColorRgba8::new(239, 68, 68, 255),
+        bg: TextBgStyle::Translucent(DEFAULT_TEXT_TRANSLUCENT_BG),
+    });
+
+    let out = rasterize_document_offscreen(&dc, dwrite, &doc).expect("rasterize translucent");
+    let i = (34 * 200 + 34) * 4;
+    let rgb = [out.bytes[i], out.bytes[i + 1], out.bytes[i + 2]];
+    assert!(
+        rgb[0] > 110 && rgb[0] < 210,
+        "expected translucent backdrop (~44% dark over white), got {rgb:?}"
+    );
 }

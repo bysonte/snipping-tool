@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use snip_core::commands::{CommandStack, EditCommand, MAX_UNDO_STEPS};
 use snip_core::document::{
-    clamp_snap_stroke_px, highlighter_stroke_from_base, step_badge_radius_from_stroke,
-    text_bg_for_color, text_font_size_from_stroke, Annotation, AnnotationId, CaptureId, ColorRgba8,
-    Document, PointF, RectF, RedactionRegion, RedactionStyle, ResizeHandle, RgbaBuffer, ShapeKind,
-    TextBgStyle, MAX_STROKE_PX, MIN_STROKE_PX,
+    clamp_snap_stroke_px, contrast_text_for_pill, highlighter_stroke_from_base,
+    step_badge_radius_from_stroke, text_bg_for_color, text_font_size_from_stroke, Annotation,
+    AnnotationId, CaptureId, ColorRgba8, Document, PointF, RectF, RedactionRegion,
+    RedactionStyle, ResizeHandle, RgbaBuffer, ShapeKind, TextBgStyle, DEFAULT_TEXT_TRANSLUCENT_BG,
+    MAX_STROKE_PX, MIN_STROKE_PX,
 };
 use snip_core::geometry::{
     plan_stitch, DpiScale, LogicalPoint, LogicalRect, MonitorDescriptor, MonitorId, PhysicalRect,
@@ -555,7 +556,78 @@ fn stroke_helpers_clamp_snap_and_update_all_annotations() {
     }
 
     if let Annotation::Text { bg, .. } = text.with_color(color) {
-        assert_eq!(bg, text_bg_for_color(color));
+        assert_eq!(bg, TextBgStyle::Pill(color));
+    } else {
+        panic!("expected Text");
+    }
+
+    let yellow = ColorRgba8::new(250, 204, 21, 255);
+    if let Annotation::Text {
+        color: c_out,
+        bg: bg_out,
+        ..
+    } = text.with_color(yellow)
+    {
+        assert_eq!(bg_out, TextBgStyle::Pill(yellow));
+        assert_eq!(c_out, contrast_text_for_pill(yellow));
+    } else {
+        panic!("expected Text");
+    }
+
+    let translucent_text = Annotation::Text {
+        id: AnnotationId::new_v7(),
+        rect: RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 100.0,
+            bottom: 40.0,
+        },
+        content: "Translucent".into(),
+        font_size_px: 16.0,
+        color: ColorRgba8::new(255, 255, 255, 255),
+        bg: TextBgStyle::Translucent(DEFAULT_TEXT_TRANSLUCENT_BG),
+    };
+    if let Annotation::Text { color: tc, bg, .. } = translucent_text.with_color(color) {
+        assert_eq!(tc, color);
+        assert_eq!(bg, TextBgStyle::Translucent(DEFAULT_TEXT_TRANSLUCENT_BG));
+    } else {
+        panic!("expected Text");
+    }
+
+    let plain_text = Annotation::Text {
+        id: AnnotationId::new_v7(),
+        rect: RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 100.0,
+            bottom: 40.0,
+        },
+        content: "Plain".into(),
+        font_size_px: 16.0,
+        color: ColorRgba8::new(255, 255, 255, 255),
+        bg: TextBgStyle::None,
+    };
+    if let Annotation::Text { color: tc, bg, .. } = plain_text.with_color(color) {
+        assert_eq!(tc, color);
+        assert_eq!(bg, TextBgStyle::None);
+    } else {
+        panic!("expected Text");
+    }
+
+    let outline_text = Annotation::Text {
+        id: AnnotationId::new_v7(),
+        rect: RectF {
+            left: 10.0,
+            top: 10.0,
+            right: 100.0,
+            bottom: 40.0,
+        },
+        content: "Outline".into(),
+        font_size_px: 16.0,
+        color: ColorRgba8::new(255, 255, 255, 255),
+        bg: text_bg_for_color(yellow),
+    };
+    if let Annotation::Text { bg, .. } = outline_text.with_color(color) {
         assert_eq!(bg, TextBgStyle::Outline(color));
     } else {
         panic!("expected Text");

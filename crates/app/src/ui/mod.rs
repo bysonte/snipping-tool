@@ -4,6 +4,7 @@ pub mod floating_card;
 pub mod history_window;
 pub mod icons;
 pub mod overlay;
+pub mod text_edit;
 
 use std::sync::OnceLock;
 

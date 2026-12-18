@@ -59,8 +59,19 @@ pub fn text_font_size_from_stroke(stroke_px: f32) -> f32 {
     (12.0 + stroke_px * 1.8).clamp(13.0, 30.0)
 }
 
+pub const DEFAULT_TEXT_TRANSLUCENT_BG: ColorRgba8 = ColorRgba8::new(15, 18, 25, 112);
+
 pub fn text_bg_for_color(color: ColorRgba8) -> TextBgStyle {
     TextBgStyle::Outline(color)
+}
+
+pub fn contrast_text_for_pill(bg: ColorRgba8) -> ColorRgba8 {
+    let lum = 0.299 * f32::from(bg.r) + 0.587 * f32::from(bg.g) + 0.114 * f32::from(bg.b);
+    if lum > 175.0 {
+        ColorRgba8::new(15, 23, 42, 255)
+    } else {
+        ColorRgba8::new(255, 255, 255, 255)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +79,7 @@ pub enum TextBgStyle {
     None,
     Pill(ColorRgba8),
     Outline(ColorRgba8),
+    Translucent(ColorRgba8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,9 +523,22 @@ impl Annotation {
     pub fn with_color(&self, color: ColorRgba8) -> Self {
         let mut out = self.clone();
         match &mut out {
-            Self::Text { bg, .. } => {
-                *bg = text_bg_for_color(color);
-            }
+            Self::Text {
+                color: text_color,
+                bg,
+                ..
+            } => match bg {
+                TextBgStyle::None | TextBgStyle::Translucent(_) => {
+                    *text_color = color;
+                }
+                TextBgStyle::Pill(c) => {
+                    *c = color;
+                    *text_color = contrast_text_for_pill(color);
+                }
+                TextBgStyle::Outline(c) => {
+                    *c = color;
+                }
+            },
             Self::Arrow { color: c, .. }
             | Self::Shape { color: c, .. }
             | Self::Freehand { color: c, .. }

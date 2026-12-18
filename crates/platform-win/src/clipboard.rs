@@ -81,6 +81,34 @@ impl Win32Clipboard {
     }
 }
 
+impl Win32Clipboard {
+    pub fn read_text(&self) -> Result<Option<String>, CoreError> {
+        let _lock = self.acquire_lock()?;
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_ID) }.is_err() {
+            return Ok(None);
+        }
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT_ID) }
+            .map_err(|e| CoreError::ClipboardBusy(format!("GetClipboardData text: {e:?}")))?;
+        let hglobal = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hglobal) };
+        if size < 2 {
+            return Ok(None);
+        }
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let max_u16 = size / 2;
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), max_u16) };
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+        let text = String::from_utf16_lossy(&slice[..len]);
+        unsafe {
+            let _ = GlobalUnlock(hglobal);
+        }
+        Ok(Some(text))
+    }
+}
+
 impl ClipboardPort for Win32Clipboard {
     fn write_image(
         &mut self,

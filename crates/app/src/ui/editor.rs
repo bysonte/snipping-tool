@@ -1,24 +1,24 @@
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
 
 use snip_core::commands::{CommandStack, EditCommand};
 use snip_core::document::{
     clamp_snap_stroke_px, highlighter_stroke_from_base, step_badge_radius_from_stroke,
-    text_bg_for_color, text_font_size_from_stroke, Annotation, AnnotationId, ColorRgba8,
-    Document, PointF, RectF, RedactionRegion, ResizeHandle, ShapeKind, DEFAULT_STROKE_PX,
-    MAX_STROKE_PX, MIN_STROKE_PX, STROKE_STEP_PX,
+    text_font_size_from_stroke, Annotation, AnnotationId, ColorRgba8, Document, PointF, RectF,
+    RedactionRegion, ResizeHandle, ShapeKind, DEFAULT_STROKE_PX, MAX_STROKE_PX, MIN_STROKE_PX,
+    STROKE_STEP_PX,
 };
 use snip_core::geometry::PhysicalRect;
-use snip_core::ports::CoreError;
+use snip_core::ports::{ClipboardPort, CoreError};
 use snip_core::state::ActiveTool;
 use snip_platform_win::capture_dxgi::AdapterBundle;
-use snip_render::scene::{build_base_bitmap, render_document, RenderMode};
+use snip_platform_win::clipboard::Win32Clipboard;
+use snip_render::scene::{build_base_bitmap, render_document, RenderMode, TEXT_PAD_X};
 use snip_storage::config::RedactionPreset;
-use windows::core::{w, HSTRING};
+use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -41,35 +41,30 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    FrameRect, InvalidateRect, ScreenToClient, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_QUALITY, FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_SETMARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_4, VK_OEM_6,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_UP,
+    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_OEM_4, VK_OEM_6, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, CS_DBLCLKS, CW_USEDEFAULT, EC_LEFTMARGIN,
-    EC_RIGHTMARGIN, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWL_USERDATA, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_SIZEALL, SPI_GETWORKAREA, SW_SHOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, CS_DBLCLKS, CW_USEDEFAULT, GWL_USERDATA,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZEWE, SPI_GETWORKAREA, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
-    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::coordinator::ActiveEditorSession;
 use crate::ui::icons::{draw_icon, UiIcon};
+use crate::ui::text_edit::{EditHitZone, InlineTextEdit, TextStylePreset};
 use crate::ui::{
     apply_modern_window_chrome, create_brush, create_text_format, draw_aligned_text,
     draw_glass_panel, draw_soft_shadow, draw_tooltip_pill, draw_vertical_divider,
@@ -83,7 +78,7 @@ use crate::ui::{
 const TOOLBAR_HEIGHT_DIP: f32 = 56.0;
 const STATUSBAR_HEIGHT_DIP: f32 = 28.0;
 const CANVAS_PAD_DIP: f32 = 20.0;
-const EDIT_CTRL_ID: isize = 2001;
+const CARET_BLINK_TIMER_ID: usize = 301;
 const MIN_MANUAL_ZOOM: f32 = 0.15;
 const MAX_MANUAL_ZOOM: f32 = 8.0;
 const HANDLE_HALF_DIP: f32 = 4.5;
@@ -114,6 +109,7 @@ enum ToolbarItem {
     Tool(ActiveTool),
     Color(usize),
     StrokeTrigger,
+    ToggleTextBackdrop,
     ToggleRedactionStyle,
     Undo,
     Redo,
@@ -122,6 +118,12 @@ enum ToolbarItem {
     CopyPath,
     DragFile,
     ConfirmPrivate,
+}
+
+struct ToolbarLayout {
+    tray_rect: D2D_RECT_F,
+    dividers: Vec<f32>,
+    items: Vec<(ToolbarItem, &'static str, D2D_RECT_F)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,28 +146,6 @@ struct StrokePopoverLayout {
     track_right: f32,
     track_cy: f32,
     presets: [(f32, D2D_RECT_F); 5],
-}
-
-struct EditorActiveEdit {
-    host_hwnd: HWND,
-    edit_hwnd: HWND,
-    hfont: HFONT,
-    font_height_px: i32,
-    doc_point: PointF,
-    doc_box_w: f32,
-    doc_box_h: f32,
-    font_size_doc: f32,
-    color: ColorRgba8,
-    editing_existing: Option<Annotation>,
-}
-
-struct EditHostState {
-    bg_brush: HBRUSH,
-}
-
-struct EditSubclassState {
-    editor_hwnd: HWND,
-    orig_proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
 }
 
 enum DragDraft {
@@ -196,6 +176,18 @@ enum DragDraft {
         before_selected: Option<Annotation>,
         current_selected: Option<Annotation>,
     },
+    TextBoxCreate {
+        start: PointF,
+    },
+    TextSelect,
+    TextMove {
+        start_doc: PointF,
+        orig_origin: PointF,
+    },
+    TextResize {
+        start_doc_x: f32,
+        orig_wrap_w: f32,
+    },
 }
 
 struct EditorSlot {
@@ -214,14 +206,14 @@ struct EditorSlot {
     selected_id: Option<AnnotationId>,
     color_idx: usize,
     stroke_px: f32,
+    text_style: TextStylePreset,
     zoom_override: Option<f32>,
     pan_dip: (f32, f32),
     space_down: bool,
     cached_base_bmp: Option<ID2D1Bitmap1>,
     base_bmp_dirty: bool,
     drag: Option<DragDraft>,
-    active_edit: Option<EditorActiveEdit>,
-    edit_bg_brush: HBRUSH,
+    active_edit: Option<InlineTextEdit>,
     hover_item: Option<ToolbarItem>,
     stroke_popover_open: bool,
     hover_popover: Option<StrokePopoverItem>,
@@ -320,16 +312,21 @@ impl EditorSlot {
         }
     }
 
-    fn toolbar_layout(
-        &self,
-    ) -> (
-        D2D_RECT_F,
-        f32,
-        f32,
-        Vec<(ToolbarItem, &'static str, D2D_RECT_F)>,
-    ) {
+    fn is_text_mode(&self) -> bool {
+        self.active_tool == ActiveTool::Text
+            || self.active_edit.is_some()
+            || self.selected_id.is_some_and(|id| {
+                self.doc
+                    .annotations
+                    .iter()
+                    .any(|a| a.id() == id && matches!(a, Annotation::Text { .. }))
+            })
+    }
+
+    fn toolbar_layout(&self) -> ToolbarLayout {
         let (win_w, _) = self.window_dip_size();
         let mut items = Vec::new();
+        let mut dividers = Vec::new();
         let tools = [
             ActiveTool::Select,
             ActiveTool::Arrow,
@@ -344,7 +341,7 @@ impl EditorSlot {
             ActiveTool::Crop,
         ];
 
-        let tray_left = 12.0f32;
+        let tray_left = 0.0f32;
         let tray_top = 8.0f32;
         let tray_bottom = 48.0f32;
         let mut x = tray_left + 4.0;
@@ -363,14 +360,14 @@ impl EditorSlot {
             ));
             x += 34.0;
         }
-        let tray_rect = D2D_RECT_F {
+        let mut tray_rect = D2D_RECT_F {
             left: tray_left,
             top: tray_top,
             right: x + 2.0,
             bottom: tray_bottom,
         };
         x = tray_rect.right + 10.0;
-        let div1_x = x;
+        dividers.push(x);
         x += 10.0;
 
         // Color swatches (24x24 hitboxes)
@@ -389,10 +386,10 @@ impl EditorSlot {
         }
 
         x += 6.0;
-        let div2_x = x;
+        dividers.push(x);
         x += 10.0;
 
-        // Stroke selector trigger pill (90x30)
+        // Stroke / text-size selector trigger pill (90x30)
         items.push((
             ToolbarItem::StrokeTrigger,
             "",
@@ -425,82 +422,106 @@ impl EditorSlot {
                 },
             ));
             x += 88.0;
+        } else if self.is_text_mode() {
+            x += 6.0;
+            let active_style = self
+                .active_edit
+                .as_ref()
+                .map_or(self.text_style, |e| e.style);
+            items.push((
+                ToolbarItem::ToggleTextBackdrop,
+                active_style.label(),
+                D2D_RECT_F {
+                    left: x,
+                    top: btn_top,
+                    right: x + 98.0,
+                    bottom: btn_top + btn_h,
+                },
+            ));
+            x += 100.0;
         }
 
-        // Right-aligned action cluster
+        x += 6.0;
+        dividers.push(x);
+        x += 10.0;
+
+        // Action cluster (centered together with the tool cluster)
         let show_clear_crop = self.doc.crop_rect.is_some();
         let show_drag = !self.private_deferred && !self.doc.has_pending_redactions();
         let show_confirm = self.private_deferred || self.doc.has_pending_redactions();
-
-        let mut right_w = 30.0 + 3.0 + 30.0 + 10.0 + 68.0 + 6.0 + 84.0; // Undo + Redo + gap + Ruta + Copiar
-        if show_clear_crop {
-            right_w += 104.0 + 6.0;
-        }
-        if show_drag {
-            right_w += 92.0 + 6.0;
-        }
-        if show_confirm {
-            right_w += 104.0 + 6.0;
-        }
-
-        let mut rx = (win_w - 12.0 - right_w).max(x + 10.0);
 
         items.push((
             ToolbarItem::Undo,
             "",
             D2D_RECT_F {
-                left: rx,
+                left: x,
                 top: btn_top + 1.0,
-                right: rx + 30.0,
+                right: x + 30.0,
                 bottom: btn_top + 31.0,
             },
         ));
-        rx += 33.0;
+        x += 33.0;
         items.push((
             ToolbarItem::Redo,
             "",
             D2D_RECT_F {
-                left: rx,
+                left: x,
                 top: btn_top + 1.0,
-                right: rx + 30.0,
+                right: x + 30.0,
                 bottom: btn_top + 31.0,
             },
         ));
-        rx += 39.0;
+        x += 39.0;
 
-        let mut add_right = |item: ToolbarItem, label: &'static str, w: f32| {
+        let mut add_action = |item: ToolbarItem, label: &'static str, w: f32, trailing_gap: f32| {
             items.push((
                 item,
                 label,
                 D2D_RECT_F {
-                    left: rx,
+                    left: x,
                     top: btn_top,
-                    right: rx + w,
+                    right: x + w,
                     bottom: btn_top + btn_h,
                 },
             ));
-            rx += w + 6.0;
+            x += w + trailing_gap;
         };
 
         if show_clear_crop {
-            add_right(ToolbarItem::ClearCrop, "Quitar recorte", 104.0);
+            add_action(ToolbarItem::ClearCrop, "Quitar recorte", 104.0, 6.0);
         }
-        add_right(ToolbarItem::CopyPath, "Ruta", 68.0);
+        add_action(ToolbarItem::CopyPath, "Ruta", 68.0, 6.0);
         if show_drag {
-            add_right(ToolbarItem::DragFile, "Arrastrar", 92.0);
+            add_action(ToolbarItem::DragFile, "Arrastrar", 92.0, 6.0);
         }
         if show_confirm {
-            add_right(ToolbarItem::CopyImage, "Copiar", 84.0);
-            add_right(ToolbarItem::ConfirmPrivate, "Confirmar", 104.0);
+            add_action(ToolbarItem::CopyImage, "Copiar", 84.0, 6.0);
+            add_action(ToolbarItem::ConfirmPrivate, "Confirmar", 104.0, 0.0);
         } else {
-            add_right(ToolbarItem::CopyImage, "Copiar", 84.0);
+            add_action(ToolbarItem::CopyImage, "Copiar", 84.0, 0.0);
         }
 
-        (tray_rect, div1_x, div2_x, items)
+        let total_w = items.last().map_or(0.0, |(_, _, r)| r.right);
+        let offset_x = ((win_w - total_w) * 0.5).max(12.0);
+        tray_rect.left += offset_x;
+        tray_rect.right += offset_x;
+        for div in &mut dividers {
+            *div += offset_x;
+        }
+        for (_, _, r) in &mut items {
+            r.left += offset_x;
+            r.right += offset_x;
+        }
+
+        ToolbarLayout {
+            tray_rect,
+            dividers,
+            items,
+        }
     }
 
     fn toolbar_buttons(&self) -> Vec<(ToolbarItem, &'static str, D2D_RECT_F)> {
-        self.toolbar_layout().3
+        self.toolbar_layout().items
     }
 
     fn is_item_enabled(&self, item: ToolbarItem) -> bool {
@@ -530,7 +551,14 @@ impl EditorSlot {
             ToolbarItem::Color(3) => ("Azul", None),
             ToolbarItem::Color(4) => ("Violeta", None),
             ToolbarItem::Color(_) => ("Blanco", None),
-            ToolbarItem::StrokeTrigger => ("Grosor de trazo", Some("[ ]")),
+            ToolbarItem::StrokeTrigger => {
+                if self.is_text_mode() {
+                    ("Tamaño de texto", Some("[ ]"))
+                } else {
+                    ("Grosor de trazo", Some("[ ]"))
+                }
+            }
+            ToolbarItem::ToggleTextBackdrop => ("Estilo de fondo de texto", None),
             ToolbarItem::ToggleRedactionStyle => match self.redaction_preset {
                 RedactionPreset::Solid => ("Cambiar censura a Mosaico", None),
                 RedactionPreset::Mosaic => ("Cambiar censura a Sólido", None),
@@ -548,6 +576,9 @@ impl EditorSlot {
     fn set_stroke_px(&mut self, px: f32, commit_to_selected: bool) {
         let snapped = clamp_snap_stroke_px(px);
         self.stroke_px = snapped;
+        if let Some(ref mut edit) = self.active_edit {
+            edit.font_size_doc = text_font_size_from_stroke(snapped);
+        }
         if commit_to_selected {
             if let Some(sel_id) = self.selected_id {
                 if let Some(before) = self.doc.annotations.iter().find(|a| a.id() == sel_id).cloned()
@@ -709,6 +740,12 @@ impl EditorSlot {
 
     fn build_preview_document(&self) -> Document {
         let mut doc = self.doc.clone();
+        if let Some(ref edit) = self.active_edit {
+            if let Some(ref existing) = edit.editing_existing {
+                let target_id = existing.id();
+                doc.annotations.retain(|a| a.id() != target_id);
+            }
+        }
         if let Some(ref draft) = self.drag {
             let color = PALETTE[self.color_idx];
             match draft {
@@ -807,7 +844,11 @@ impl EditorSlot {
                 | DragDraft::StrokeSlider {
                     current_selected: None,
                     ..
-                } => {}
+                }
+                | DragDraft::TextBoxCreate { .. }
+                | DragDraft::TextSelect
+                | DragDraft::TextMove { .. }
+                | DragDraft::TextResize { .. } => {}
             }
         }
         doc
@@ -936,9 +977,9 @@ impl EditorSlot {
             bottom: oy + self.doc.base_image.height as f32 * zoom,
         };
 
-        let (tray_rect, div1_x, div2_x, buttons) = self.toolbar_layout();
+        let tb = self.toolbar_layout();
         let hovered_tooltip = self.hover_item.and_then(|it| {
-            buttons
+            tb.items
                 .iter()
                 .find(|(b, _, _)| *b == it)
                 .map(|(_, _, r)| (it, *r))
@@ -977,19 +1018,45 @@ impl EditorSlot {
             let _ = draw_soft_shadow(&self.d2d_context, doc_rect_dip, 2.0, 16.0);
 
             self.d2d_context.SetTransform(&doc_transform);
-            let render_res = render_document(
+            let mut render_res = render_document(
                 &self.d2d_context,
                 &self.dwrite,
                 &base_bmp,
                 &preview_doc,
                 RenderMode::Interactive,
             );
+            let mut edit_box_doc = None;
+            if render_res.is_ok() {
+                if let Some(ref edit) = self.active_edit {
+                    match edit.draw_doc_space(&self.d2d_context, &self.dwrite, zoom) {
+                        Ok(r) => edit_box_doc = Some(r),
+                        Err(e) => render_res = Err(e),
+                    }
+                }
+            }
             self.d2d_context.SetTransform(&identity);
             self.d2d_context
                 .DrawRectangle(&doc_rect_dip, &doc_frame_brush, 1.0, None);
 
             if render_res.is_ok() {
-                if let Some(sel_id) = self.selected_id {
+                if let Some(r) = edit_box_doc {
+                    if let Some(ref edit) = self.active_edit {
+                        let (dl, dt) = self.doc_to_dip(PointF { x: r.left, y: r.top });
+                        let (dr, db) = self.doc_to_dip(PointF {
+                            x: r.right,
+                            y: r.bottom,
+                        });
+                        let _ = edit.draw_chrome_dip(
+                            &self.d2d_context,
+                            D2D_RECT_F {
+                                left: dl,
+                                top: dt,
+                                right: dr,
+                                bottom: db,
+                            },
+                        );
+                    }
+                } else if let Some(sel_id) = self.selected_id {
                     if let Some(ann) = preview_doc.annotations.iter().find(|a| a.id() == sel_id) {
                         draw_selection_overlay(
                             &self.d2d_context,
@@ -1031,7 +1098,7 @@ impl EditorSlot {
 
             // Recessed tool tray pill
             let tray_rr = D2D1_ROUNDED_RECT {
-                rect: tray_rect,
+                rect: tb.tray_rect,
                 radiusX: 10.0,
                 radiusY: 10.0,
             };
@@ -1039,10 +1106,11 @@ impl EditorSlot {
             self.d2d_context
                 .DrawRoundedRectangle(&tray_rr, &border_brush, 1.0, None);
 
-            let _ = draw_vertical_divider(&self.d2d_context, div1_x, 14.0, 42.0);
-            let _ = draw_vertical_divider(&self.d2d_context, div2_x, 14.0, 42.0);
+            for div_x in tb.dividers {
+                let _ = draw_vertical_divider(&self.d2d_context, div_x, 14.0, 42.0);
+            }
 
-            for (item, label, rect) in buttons {
+            for (item, label, rect) in tb.items {
                 let enabled = self.is_item_enabled(item);
                 let hovered = enabled && self.hover_item == Some(item);
                 match item {
@@ -1121,46 +1189,80 @@ impl EditorSlot {
                         }
 
                         let cy = (rect.top + rect.bottom) * 0.5;
-                        let c = PALETTE[self.color_idx];
-                        let sample_brush = create_brush(
-                            &self.d2d_context,
-                            D2D1_COLOR_F {
-                                r: f32::from(c.r) / 255.0,
-                                g: f32::from(c.g) / 255.0,
-                                b: f32::from(c.b) / 255.0,
-                                a: 1.0,
-                            },
-                        )?;
                         let sample_style = create_round_stroke(&self.d2d_context)?;
-                        let sample_w = (self.stroke_px * 0.85).clamp(1.2, 6.5);
-                        self.d2d_context.DrawLine(
-                            D2D_POINT_2F {
-                                x: rect.left + 10.0,
-                                y: cy,
-                            },
-                            D2D_POINT_2F {
-                                x: rect.left + 25.0,
-                                y: cy,
-                            },
-                            &sample_brush,
-                            sample_w,
-                            &sample_style,
-                        );
+                        if self.is_text_mode() {
+                            let font_px = self.active_edit.as_ref().map_or_else(
+                                || text_font_size_from_stroke(self.stroke_px),
+                                |e| e.font_size_doc,
+                            );
+                            draw_aligned_text(
+                                &self.d2d_context,
+                                &self.dwrite,
+                                "Aa",
+                                &btn_fmt,
+                                D2D_RECT_F {
+                                    left: rect.left + 9.0,
+                                    top: rect.top,
+                                    right: rect.left + 30.0,
+                                    bottom: rect.bottom,
+                                },
+                                if open { &accent_bright } else { &secondary_brush },
+                            );
+                            let lbl = format!("{} px", font_px.round() as i32);
+                            draw_aligned_text(
+                                &self.d2d_context,
+                                &self.dwrite,
+                                &lbl,
+                                &btn_fmt,
+                                D2D_RECT_F {
+                                    left: rect.left + 31.0,
+                                    top: rect.top,
+                                    right: rect.right - 18.0,
+                                    bottom: rect.bottom,
+                                },
+                                if open { &accent_bright } else { &text_brush },
+                            );
+                        } else {
+                            let c = PALETTE[self.color_idx];
+                            let sample_brush = create_brush(
+                                &self.d2d_context,
+                                D2D1_COLOR_F {
+                                    r: f32::from(c.r) / 255.0,
+                                    g: f32::from(c.g) / 255.0,
+                                    b: f32::from(c.b) / 255.0,
+                                    a: 1.0,
+                                },
+                            )?;
+                            let sample_w = (self.stroke_px * 0.85).clamp(1.2, 6.5);
+                            self.d2d_context.DrawLine(
+                                D2D_POINT_2F {
+                                    x: rect.left + 10.0,
+                                    y: cy,
+                                },
+                                D2D_POINT_2F {
+                                    x: rect.left + 25.0,
+                                    y: cy,
+                                },
+                                &sample_brush,
+                                sample_w,
+                                &sample_style,
+                            );
 
-                        let lbl = format_stroke_px(self.stroke_px);
-                        draw_aligned_text(
-                            &self.d2d_context,
-                            &self.dwrite,
-                            &lbl,
-                            &btn_fmt,
-                            D2D_RECT_F {
-                                left: rect.left + 31.0,
-                                top: rect.top,
-                                right: rect.right - 18.0,
-                                bottom: rect.bottom,
-                            },
-                            if open { &accent_bright } else { &text_brush },
-                        );
+                            let lbl = format_stroke_px(self.stroke_px);
+                            draw_aligned_text(
+                                &self.d2d_context,
+                                &self.dwrite,
+                                &lbl,
+                                &btn_fmt,
+                                D2D_RECT_F {
+                                    left: rect.left + 31.0,
+                                    top: rect.top,
+                                    right: rect.right - 18.0,
+                                    bottom: rect.bottom,
+                                },
+                                if open { &accent_bright } else { &text_brush },
+                            );
+                        }
 
                         let chev_x = rect.right - 11.5;
                         let chev_brush = if open {
@@ -1267,6 +1369,104 @@ impl EditorSlot {
                             (rect.top + rect.bottom) * 0.5,
                             15.0,
                             brush,
+                        );
+                    }
+                    ToolbarItem::ToggleTextBackdrop => {
+                        let active_style = self
+                            .active_edit
+                            .as_ref()
+                            .map_or(self.text_style, |e| e.style);
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.d2d_context.FillRoundedRectangle(
+                            &rr,
+                            if hovered { &hover_brush } else { &elev_brush },
+                        );
+                        self.d2d_context.DrawRoundedRectangle(
+                            &rr,
+                            if hovered {
+                                &border_strong
+                            } else {
+                                &border_brush
+                            },
+                            1.0,
+                            None,
+                        );
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let sw_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: rect.left + 9.0,
+                                top: cy - 6.0,
+                                right: rect.left + 21.0,
+                                bottom: cy + 6.0,
+                            },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
+                        match active_style {
+                            TextStylePreset::Translucent => {
+                                let fill = create_brush(
+                                    &self.d2d_context,
+                                    D2D1_COLOR_F {
+                                        r: 0.06,
+                                        g: 0.07,
+                                        b: 0.10,
+                                        a: 0.65,
+                                    },
+                                )?;
+                                let rim = create_brush(
+                                    &self.d2d_context,
+                                    D2D1_COLOR_F {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: 0.35,
+                                    },
+                                )?;
+                                self.d2d_context.FillRoundedRectangle(&sw_rr, &fill);
+                                self.d2d_context
+                                    .DrawRoundedRectangle(&sw_rr, &rim, 1.0, None);
+                            }
+                            TextStylePreset::Transparent => {
+                                self.d2d_context.DrawRoundedRectangle(
+                                    &sw_rr,
+                                    &secondary_brush,
+                                    1.2,
+                                    None,
+                                );
+                            }
+                            TextStylePreset::Pill => {
+                                let c = self
+                                    .active_edit
+                                    .as_ref()
+                                    .map_or(PALETTE[self.color_idx], |e| e.palette_color);
+                                let fill = create_brush(
+                                    &self.d2d_context,
+                                    D2D1_COLOR_F {
+                                        r: f32::from(c.r) / 255.0,
+                                        g: f32::from(c.g) / 255.0,
+                                        b: f32::from(c.b) / 255.0,
+                                        a: 1.0,
+                                    },
+                                )?;
+                                self.d2d_context.FillRoundedRectangle(&sw_rr, &fill);
+                            }
+                        }
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            label,
+                            &btn_fmt,
+                            D2D_RECT_F {
+                                left: rect.left + 26.0,
+                                top: rect.top,
+                                right: rect.right - 6.0,
+                                bottom: rect.bottom,
+                            },
+                            &text_brush,
                         );
                     }
                     ToolbarItem::ToggleRedactionStyle => {
@@ -1553,7 +1753,9 @@ impl EditorSlot {
                 dot_color,
             );
 
-            let left_banner = if self.private_deferred {
+            let left_banner = if self.active_edit.is_some() {
+                "Editando texto · Enter nueva línea · Ctrl+Enter aceptar · Esc cancelar · Arrastrá borde para mover".to_string()
+            } else if self.private_deferred {
                 "Modo privado: censurá o editá y pulsá Confirmar (Enter) o Ctrl+C".to_string()
             } else if self.doc.has_pending_redactions() {
                 "Censuras pendientes: auto-copia pausada hasta confirmar (Enter o Ctrl+C)"
@@ -1638,18 +1840,80 @@ impl EditorSlot {
             self.base_bmp_dirty = true;
         }
     }
+
+    fn start_caret_timer(&self) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, CARET_BLINK_TIMER_ID, 530, None);
+        }
+    }
+
+    fn stop_caret_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, CARET_BLINK_TIMER_ID);
+        }
+    }
+
+    fn commit_active_edit(&mut self, commit: bool) -> bool {
+        self.stop_caret_timer();
+        let Some(edit) = self.active_edit.take() else {
+            return false;
+        };
+        if !commit {
+            return true;
+        }
+        let committed = edit.to_committed_annotation(&self.dwrite);
+        match (edit.editing_existing, committed) {
+            (Some(before), Some(after)) => {
+                if after != before {
+                    self.apply_command(EditCommand::ReplaceAnnotation { before, after });
+                }
+            }
+            (Some(before), None) => {
+                if let Some((index, _)) = CommandStack::find_annotation(&self.doc, before.id()) {
+                    self.apply_command(EditCommand::RemoveAnnotation {
+                        index,
+                        annotation: before,
+                    });
+                }
+            }
+            (None, Some(ann)) => {
+                self.apply_command(EditCommand::AddAnnotation(ann));
+            }
+            (None, None) => {}
+        }
+        true
+    }
+
+    fn spawn_new_text_edit(&mut self, pt: PointF) {
+        let font_size = text_font_size_from_stroke(self.stroke_px);
+        let color = PALETTE[self.color_idx];
+        self.selected_id = None;
+        self.active_edit = Some(InlineTextEdit::new_at(
+            pt,
+            font_size,
+            color,
+            self.text_style,
+        ));
+        self.start_caret_timer();
+    }
+
+    fn spawn_existing_text_edit(&mut self, ann: Annotation, click_doc: Option<PointF>) {
+        if let Some(edit) = InlineTextEdit::from_existing(ann, &self.dwrite, click_doc) {
+            self.text_style = edit.style;
+            if let Some(idx) = PALETTE.iter().position(|&c| c == edit.palette_color) {
+                self.color_idx = idx;
+            }
+            self.selected_id = None;
+            self.active_edit = Some(edit);
+            self.start_caret_timer();
+        }
+    }
 }
 
 impl Drop for EditorSlot {
     fn drop(&mut self) {
-        if let Some(edit) = self.active_edit.take() {
-            cleanup_editor_edit(edit, false, HWND::default());
-        }
-        unsafe {
-            if !self.edit_bg_brush.is_invalid() {
-                let _ = DeleteObject(self.edit_bg_brush);
-            }
-        }
+        self.stop_caret_timer();
+        self.active_edit = None;
     }
 }
 
@@ -1664,7 +1928,6 @@ impl EditorWindow {
         redaction_preset: RedactionPreset,
     ) -> Result<Self, CoreError> {
         register_editor_class();
-        register_edit_host_class();
 
         let dpi = unsafe { GetDpiForSystem() }.max(96);
         let scale = dpi as f32 / 96.0;
@@ -1724,6 +1987,7 @@ impl EditorWindow {
             .map_err(|e| CoreError::CaptureUnsupported(format!("CreateWindowExW editor: {e:?}")))?
         };
         apply_modern_window_chrome(hwnd, true);
+        snip_platform_win::tray::apply_app_window_icon(hwnd);
 
         let mut client = RECT::default();
         unsafe {
@@ -1789,6 +2053,7 @@ impl EditorWindow {
             selected_id: None,
             color_idx: 0,
             stroke_px: DEFAULT_STROKE_PX,
+            text_style: TextStylePreset::Translucent,
             zoom_override: None,
             pan_dip: (0.0, 0.0),
             space_down: false,
@@ -1796,7 +2061,6 @@ impl EditorWindow {
             base_bmp_dirty: true,
             drag: None,
             active_edit: None,
-            edit_bg_brush: unsafe { CreateSolidBrush(COLORREF(0x0020_1A18)) },
             hover_item: None,
             stroke_popover_open: false,
             hover_popover: None,
@@ -1863,7 +2127,10 @@ impl EditorWindow {
     }
 
     pub fn commit_open_text_if_any(&self) {
-        commit_active_edit_slot(&self.slot, true, false);
+        let mut s = self.slot.borrow_mut();
+        if s.commit_active_edit(true) {
+            let _ = s.render();
+        }
     }
 }
 
@@ -1883,142 +2150,6 @@ impl Drop for EditorWindow {
     }
 }
 
-enum TextEditCommit {
-    None,
-    Add(Annotation),
-    Replace {
-        before: Annotation,
-        after: Annotation,
-    },
-    Remove(Annotation),
-}
-
-fn cleanup_editor_edit(edit: EditorActiveEdit, commit: bool, refocus_hwnd: HWND) -> TextEditCommit {
-    unsafe {
-        let state_ptr =
-            SetWindowLongPtrW(edit.edit_hwnd, GWL_USERDATA, 0) as *mut EditSubclassState;
-        if !state_ptr.is_null() {
-            let state = Box::from_raw(state_ptr);
-            if let Some(orig) = state.orig_proc {
-                SetWindowLongPtrW(
-                    edit.edit_hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
-                    orig as usize as isize,
-                );
-            }
-        }
-    }
-
-    let result = if commit {
-        let content = read_window_text(edit.edit_hwnd).replace("\r\n", "\n");
-        let non_empty = !content.trim().is_empty();
-        match edit.editing_existing {
-            Some(before) => {
-                if non_empty {
-                    if let Annotation::Text {
-                        id,
-                        rect,
-                        font_size_px,
-                        color,
-                        bg,
-                        ..
-                    } = &before
-                    {
-                        let after = Annotation::Text {
-                            id: *id,
-                            rect: *rect,
-                            content,
-                            font_size_px: *font_size_px,
-                            color: *color,
-                            bg: *bg,
-                        };
-                        if after != before {
-                            TextEditCommit::Replace { before, after }
-                        } else {
-                            TextEditCommit::None
-                        }
-                    } else {
-                        TextEditCommit::None
-                    }
-                } else {
-                    TextEditCommit::Remove(before)
-                }
-            }
-            None if non_empty => TextEditCommit::Add(Annotation::Text {
-                id: AnnotationId::new_v7(),
-                rect: RectF {
-                    left: edit.doc_point.x,
-                    top: edit.doc_point.y,
-                    right: edit.doc_point.x + edit.doc_box_w,
-                    bottom: edit.doc_point.y + edit.doc_box_h,
-                },
-                content,
-                font_size_px: edit.font_size_doc,
-                color: ColorRgba8::new(255, 255, 255, 255),
-                bg: text_bg_for_color(edit.color),
-            }),
-            None => TextEditCommit::None,
-        }
-    } else {
-        TextEditCommit::None
-    };
-
-    unsafe {
-        let host_ptr = SetWindowLongPtrW(edit.host_hwnd, GWL_USERDATA, 0) as *mut EditHostState;
-        let _ = DestroyWindow(edit.edit_hwnd);
-        let _ = DestroyWindow(edit.host_hwnd);
-        if !host_ptr.is_null() {
-            drop(Box::from_raw(host_ptr));
-        }
-        if !edit.hfont.is_invalid() {
-            let _ = DeleteObject(edit.hfont);
-        }
-        if !refocus_hwnd.0.is_null() {
-            let _ = SetFocus(refocus_hwnd);
-            let _ = InvalidateRect(refocus_hwnd, None, false);
-        }
-    }
-
-    result
-}
-
-fn commit_active_edit_slot(slot_rc: &Rc<RefCell<EditorSlot>>, commit: bool, restore_focus: bool) {
-    let (taken, editor_hwnd) = {
-        let mut s = slot_rc.borrow_mut();
-        (s.active_edit.take(), s.hwnd)
-    };
-    if let Some(edit) = taken {
-        let target = if restore_focus {
-            editor_hwnd
-        } else {
-            HWND::default()
-        };
-        match cleanup_editor_edit(edit, commit, target) {
-            TextEditCommit::Add(ann) => {
-                slot_rc
-                    .borrow_mut()
-                    .apply_command(EditCommand::AddAnnotation(ann));
-            }
-            TextEditCommit::Replace { before, after } => {
-                slot_rc
-                    .borrow_mut()
-                    .apply_command(EditCommand::ReplaceAnnotation { before, after });
-            }
-            TextEditCommit::Remove(before) => {
-                let mut s = slot_rc.borrow_mut();
-                if let Some((index, _)) = CommandStack::find_annotation(&s.doc, before.id()) {
-                    s.apply_command(EditCommand::RemoveAnnotation {
-                        index,
-                        annotation: before,
-                    });
-                }
-            }
-            TextEditCommit::None => {}
-        }
-        let _ = slot_rc.borrow_mut().render();
-    }
-}
-
 fn find_text_annotation_at(doc: &Document, pt: PointF) -> Option<Annotation> {
     doc.annotations.iter().rev().find_map(|ann| match ann {
         Annotation::Text { rect, .. }
@@ -2033,323 +2164,24 @@ fn find_text_annotation_at(doc: &Document, pt: PointF) -> Option<Annotation> {
     })
 }
 
-fn spawn_editor_text(
-    slot_rc: &Rc<RefCell<EditorSlot>>,
-    doc_point: PointF,
-    existing: Option<Annotation>,
-) -> Result<(), CoreError> {
-    commit_active_edit_slot(slot_rc, true, false);
-    register_edit_host_class();
-
-    let (editor_hwnd, dpi, ox, oy, zoom, bg_brush, palette_color, stroke_px) = {
-        let s = slot_rc.borrow();
-        let (ox, oy, zoom) = s.canvas_transform();
-        (
-            s.hwnd,
-            s.dpi,
-            ox,
-            oy,
-            zoom,
-            s.edit_bg_brush,
-            PALETTE[s.color_idx],
-            s.stroke_px,
-        )
-    };
-
-    let (anchor, doc_box_w, doc_box_h, font_size_doc, initial_text, color) = match &existing {
-        Some(Annotation::Text {
-            rect,
-            content,
-            font_size_px,
-            color,
-            ..
-        }) => (
-            PointF {
-                x: rect.left,
-                y: rect.top,
-            },
-            (rect.right - rect.left).max(200.0),
-            (rect.bottom - rect.top).max(60.0),
-            *font_size_px,
-            content.clone(),
-            *color,
-        ),
-        _ => (
-            doc_point,
-            240.0f32,
-            68.0f32,
-            text_font_size_from_stroke(stroke_px),
-            String::new(),
-            palette_color,
-        ),
-    };
-
-    let scale = dpi.max(96) as f32 / 96.0;
-    let canvas_x_dip = ox + anchor.x * zoom;
-    let canvas_y_dip = oy + anchor.y * zoom;
-    let x_px = (canvas_x_dip * scale).round() as i32;
-    let y_px = (canvas_y_dip * scale).round() as i32;
-    let w_px = (doc_box_w * zoom * scale).round().clamp(140.0, 520.0) as i32;
-    let h_px = (doc_box_h * zoom * scale).round().clamp(44.0, 240.0) as i32;
-    let font_height = -((font_size_doc * zoom * scale).round().clamp(12.0, 48.0) as i32);
-
-    let mut screen_tl = POINT { x: x_px, y: y_px };
-    unsafe {
-        let _ = ClientToScreen(editor_hwnd, &mut screen_tl);
-    }
-
-    let hinstance: HINSTANCE = unsafe {
-        GetModuleHandleW(None)
-            .map_err(|e| CoreError::CaptureUnsupported(format!("GetModuleHandleW: {e:?}")))?
-    }
-    .into();
-
-    let host_state = Box::into_raw(Box::new(EditHostState { bg_brush }));
-    let host_hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("SnipEditorEditHostClass"),
-            w!(""),
-            WS_POPUP | WS_VISIBLE,
-            screen_tl.x,
-            screen_tl.y,
-            w_px,
-            h_px,
-            editor_hwnd,
-            None,
-            hinstance,
-            Some(host_state.cast()),
-        )
-        .map_err(|e| CoreError::CaptureUnsupported(format!("CreateWindowExW edit host: {e:?}")))?
-    };
-    apply_modern_window_chrome(host_hwnd, false);
-    unsafe {
-        SetWindowLongPtrW(host_hwnd, GWL_USERDATA, host_state as isize);
-    }
-
-    let edit_hwnd = unsafe {
-        CreateWindowExW(
-            Default::default(),
-            w!("EDIT"),
-            w!(""),
-            WS_CHILD
-                | WS_VISIBLE
-                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                    (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-                ),
-            2,
-            2,
-            (w_px - 4).max(16),
-            (h_px - 4).max(16),
-            host_hwnd,
-            windows::Win32::UI::WindowsAndMessaging::HMENU(EDIT_CTRL_ID as *mut c_void),
-            hinstance,
-            None,
-        )
-        .map_err(|e| CoreError::CaptureUnsupported(format!("CreateWindowExW EDIT: {e:?}")))?
-    };
-
-    let hfont = unsafe {
-        CreateFontW(
-            font_height,
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            DEFAULT_QUALITY.0 as u32,
-            FF_SWISS.0 as u32,
-            w!("Segoe UI"),
-        )
-    };
-    unsafe {
-        SendMessageW(
-            edit_hwnd,
-            windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
-            WPARAM(hfont.0 as usize),
-            LPARAM(1),
-        );
-        SendMessageW(
-            edit_hwnd,
-            EM_SETMARGINS,
-            WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize),
-            LPARAM(6),
-        );
-        if !initial_text.is_empty() {
-            let win_text = initial_text.replace("\r\n", "\n").replace('\n', "\r\n");
-            let hstr = HSTRING::from(win_text);
-            let _ = SetWindowTextW(edit_hwnd, &hstr);
-        }
-        let _ = MoveWindow(
-            edit_hwnd,
-            2,
-            2,
-            (w_px - 4).max(16),
-            (h_px - 4).max(16),
-            true,
-        );
-    }
-
-    let orig_ptr = unsafe {
-        SetWindowLongPtrW(
-            edit_hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
-            editor_edit_subclass_proc as *const () as usize as isize,
-        )
-    };
-    let orig_proc = if orig_ptr != 0 {
-        Some(unsafe {
-            std::mem::transmute::<
-                isize,
-                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-            >(orig_ptr)
-        })
-    } else {
-        None
-    };
-
-    let sub_state = Box::into_raw(Box::new(EditSubclassState {
-        editor_hwnd,
-        orig_proc,
-    }));
-    unsafe {
-        SetWindowLongPtrW(edit_hwnd, GWL_USERDATA, sub_state as isize);
-        let _ = SetFocus(edit_hwnd);
-    }
-
-    slot_rc.borrow_mut().active_edit = Some(EditorActiveEdit {
-        host_hwnd,
-        edit_hwnd,
-        hfont,
-        font_height_px: font_height,
-        doc_point: anchor,
-        doc_box_w,
-        doc_box_h,
-        font_size_doc,
-        color,
-        editing_existing: existing,
-    });
-
-    Ok(())
-}
-
-fn read_window_text(hwnd: HWND) -> String {
-    let len = unsafe { GetWindowTextLengthW(hwnd) };
-    if len <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; (len + 1) as usize];
-    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
-}
-
 fn register_editor_class() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let (big_icon, small_icon) = snip_platform_win::tray::app_window_icons();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
             lpfnWndProc: Some(editor_wnd_proc),
             hInstance: hinstance,
+            hIcon: big_icon,
+            hIconSm: small_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: w!("SnipAppEditorClass"),
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc);
     });
-}
-
-fn register_edit_host_class() {
-    static REGISTERED: std::sync::Once = std::sync::Once::new();
-    REGISTERED.call_once(|| unsafe {
-        let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(editor_edit_host_wnd_proc),
-            hInstance: hinstance,
-            lpszClassName: w!("SnipEditorEditHostClass"),
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-    });
-}
-
-unsafe extern "system" fn editor_edit_host_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_PAINT {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let ptr = GetWindowLongPtrW(hwnd, GWL_USERDATA) as *const EditHostState;
-        if !ptr.is_null() {
-            let _ = FillRect(hdc, &rc, (*ptr).bg_brush);
-        }
-        let accent_brush = CreateSolidBrush(COLORREF(0x00F6_823B));
-        let _ = FrameRect(hdc, &rc, accent_brush);
-        let _ = DeleteObject(accent_brush);
-        let _ = EndPaint(hwnd, &ps);
-        return LRESULT(0);
-    }
-    if msg == WM_CTLCOLOREDIT {
-        let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
-        windows::Win32::Graphics::Gdi::SetTextColor(hdc, COLORREF(0x00F7_F5F4));
-        windows::Win32::Graphics::Gdi::SetBkColor(hdc, COLORREF(0x0020_1A18));
-        let ptr = GetWindowLongPtrW(hwnd, GWL_USERDATA) as *const EditHostState;
-        if !ptr.is_null() {
-            return LRESULT((*ptr).bg_brush.0 as isize);
-        }
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-unsafe extern "system" fn editor_edit_subclass_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWL_USERDATA) as *const EditSubclassState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let state = &*ptr;
-    let editor_hwnd = state.editor_hwnd;
-    let orig_proc = state.orig_proc;
-
-    if msg == WM_KEYDOWN {
-        let key = wparam.0 as u16;
-        let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
-        if (key == VK_RETURN.0 && ctrl_down) || key == VK_ESCAPE.0 {
-            let slot_ptr =
-                GetWindowLongPtrW(editor_hwnd, GWL_USERDATA) as *const RefCell<EditorSlot>;
-            if !slot_ptr.is_null() {
-                let slot_rc = Rc::from_raw(slot_ptr);
-                commit_active_edit_slot(&slot_rc, key == VK_RETURN.0, true);
-                let _ = Rc::into_raw(slot_rc);
-                return LRESULT(0);
-            }
-        }
-    }
-
-    if msg == WM_CHAR && wparam.0 == 0x0A {
-        return LRESULT(0);
-    }
-
-    if let Some(orig) = orig_proc {
-        return CallWindowProcW(Some(orig), hwnd, msg, wparam, lparam);
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn editor_wnd_proc(
@@ -2389,43 +2221,36 @@ unsafe extern "system" fn editor_wnd_proc(
                         DXGI_FORMAT_B8G8R8A8_UNORM,
                         DXGI_SWAP_CHAIN_FLAG(0),
                     );
-                    sync_active_edit_geometry(&mut s);
                     let _ = s.render();
                 }
                 Some(LRESULT(0))
             }
-            WM_MOVE => {
-                let mut s = slot_rc.borrow_mut();
-                sync_active_edit_geometry(&mut s);
-                Some(LRESULT(0))
+            WM_TIMER => {
+                if wparam.0 == CARET_BLINK_TIMER_ID {
+                    let mut s = slot_rc.borrow_mut();
+                    if let Some(ref mut edit) = s.active_edit {
+                        edit.caret_visible = !edit.caret_visible;
+                        let _ = s.render();
+                    }
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
             }
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xffff) as u32;
                 if state == WA_INACTIVE {
-                    let other_hwnd = lparam.0;
-                    let is_own_edit = {
-                        let s = slot_rc.borrow();
-                        s.active_edit.as_ref().is_some_and(|e| {
-                            e.host_hwnd.0 as isize == other_hwnd
-                                || e.edit_hwnd.0 as isize == other_hwnd
-                        })
-                    };
-                    if !is_own_edit {
-                        commit_active_edit_slot(&slot_rc, true, false);
-                        let mut s = slot_rc.borrow_mut();
-                        s.space_down = false;
-                        s.stroke_popover_open = false;
-                        s.hover_popover = None;
-                        s.pending_events.push(EditorEvent::WindowDeactivated);
-                    }
+                    let mut s = slot_rc.borrow_mut();
+                    s.commit_active_edit(true);
+                    s.space_down = false;
+                    s.stroke_popover_open = false;
+                    s.hover_popover = None;
+                    s.pending_events.push(EditorEvent::WindowDeactivated);
+                    let _ = s.render();
                 }
                 Some(LRESULT(0))
             }
             WM_MBUTTONDOWN => {
-                let has_edit = slot_rc.borrow().active_edit.is_some();
-                if has_edit {
-                    commit_active_edit_slot(&slot_rc, true, true);
-                }
                 let x_px = (lparam.0 & 0xffff) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
                 let mut s = slot_rc.borrow_mut();
@@ -2483,7 +2308,6 @@ unsafe extern "system" fn editor_wnd_proc(
                     } else {
                         s.pan_dip.1 += delta_raw * 48.0;
                     }
-                    sync_active_edit_geometry(&mut s);
                     let _ = s.render();
                 }
                 Some(LRESULT(0))
@@ -2491,34 +2315,36 @@ unsafe extern "system" fn editor_wnd_proc(
             WM_LBUTTONDBLCLK => {
                 let x_px = (lparam.0 & 0xffff) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
-                let (x_dip, y_dip) = {
-                    let s = slot_rc.borrow();
-                    let scale = s.dpi.max(96) as f32 / 96.0;
-                    (x_px / scale, y_px / scale)
-                };
-                let text_hit = {
-                    let s = slot_rc.borrow();
-                    if s.active_tool == ActiveTool::Select {
-                        s.dip_to_doc(x_dip, y_dip)
-                            .and_then(|pt| find_text_annotation_at(&s.doc, pt).map(|ann| (pt, ann)))
-                    } else {
-                        None
+                let mut s = slot_rc.borrow_mut();
+                let scale = s.dpi.max(96) as f32 / 96.0;
+                let x_dip = x_px / scale;
+                let y_dip = y_px / scale;
+                let (_, _, zoom) = s.canvas_transform();
+                let pt_unclamped = s.dip_to_doc_unclamped(x_dip, y_dip);
+                let dwrite = s.dwrite.clone();
+                let mut res = None;
+                if let Some(ref mut edit) = s.active_edit {
+                    if edit.hit_test_zone(&dwrite, pt_unclamped, zoom) == EditHitZone::Interior {
+                        let pos = edit.hit_test_caret(&dwrite, pt_unclamped);
+                        edit.select_word_at(pos);
+                        edit.caret_visible = true;
+                        s.start_caret_timer();
+                        let _ = s.render();
+                        res = Some(LRESULT(0));
                     }
-                };
-                if let Some((pt, ann)) = text_hit {
-                    let _ = spawn_editor_text(&slot_rc, pt, Some(ann));
-                    Some(LRESULT(0))
-                } else {
-                    None
                 }
+                if res.is_none() && s.active_tool == ActiveTool::Select {
+                    if let Some(pt) = s.dip_to_doc(x_dip, y_dip) {
+                        if let Some(ann) = find_text_annotation_at(&s.doc, pt) {
+                            s.spawn_existing_text_edit(ann, Some(pt));
+                            let _ = s.render();
+                            res = Some(LRESULT(0));
+                        }
+                    }
+                }
+                res
             }
             WM_LBUTTONDOWN => {
-                // Clicking inside canvas commits any open EDIT text first
-                let has_edit = slot_rc.borrow().active_edit.is_some();
-                if has_edit {
-                    commit_active_edit_slot(&slot_rc, true, true);
-                }
-
                 let x_px = (lparam.0 & 0xffff) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
                 let (x_dip, y_dip) = {
@@ -2526,6 +2352,7 @@ unsafe extern "system" fn editor_wnd_proc(
                     let scale = s.dpi.max(96) as f32 / 96.0;
                     (x_px / scale, y_px / scale)
                 };
+                let shift_down = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
 
                 let popover_was_open = slot_rc.borrow().stroke_popover_open;
                 if popover_was_open {
@@ -2547,6 +2374,9 @@ unsafe extern "system" fn editor_wnd_proc(
                             StrokePopoverItem::Slider => {
                                 let px = s.stroke_from_slider_x(x_dip);
                                 s.stroke_px = px;
+                                if let Some(ref mut edit) = s.active_edit {
+                                    edit.font_size_doc = text_font_size_from_stroke(px);
+                                }
                                 let before_selected = s.selected_id.and_then(|id| {
                                     s.doc.annotations.iter().find(|a| a.id() == id).cloned()
                                 });
@@ -2572,6 +2402,14 @@ unsafe extern "system" fn editor_wnd_proc(
                         if toolbar_hit == Some(ToolbarItem::StrokeTrigger) {
                             let _ = slot_rc.borrow_mut().render();
                         } else if let Some(item) = toolbar_hit {
+                            if !matches!(
+                                item,
+                                ToolbarItem::Color(_)
+                                    | ToolbarItem::StrokeTrigger
+                                    | ToolbarItem::ToggleTextBackdrop
+                            ) {
+                                slot_rc.borrow_mut().commit_active_edit(true);
+                            }
                             handle_toolbar_click(&slot_rc, item);
                         } else {
                             let _ = slot_rc.borrow_mut().render();
@@ -2581,100 +2419,190 @@ unsafe extern "system" fn editor_wnd_proc(
                     Some(LRESULT(0))
                 } else {
                     let toolbar_hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
-                if let Some(item) = toolbar_hit {
-                    handle_toolbar_click(&slot_rc, item);
-                    Some(LRESULT(0))
-                } else if slot_rc.borrow().space_down {
-                    let mut s = slot_rc.borrow_mut();
-                    let start_pan = s.pan_dip;
-                    s.drag = Some(DragDraft::Pan {
-                        start_dip: (x_dip, y_dip),
-                        start_pan,
-                    });
-                    let _ = SetCapture(hwnd);
-                    let _ = SetFocus(hwnd);
-                    Some(LRESULT(0))
-                } else {
-                    let (tool, doc_pt, color, stroke, zoom) = {
-                        let s = slot_rc.borrow();
+                    if let Some(item) = toolbar_hit {
+                        if !matches!(
+                            item,
+                            ToolbarItem::Color(_)
+                                | ToolbarItem::StrokeTrigger
+                                | ToolbarItem::ToggleTextBackdrop
+                        ) {
+                            slot_rc.borrow_mut().commit_active_edit(true);
+                        }
+                        handle_toolbar_click(&slot_rc, item);
+                        let _ = SetFocus(hwnd);
+                        Some(LRESULT(0))
+                    } else if slot_rc.borrow().space_down {
+                        let mut s = slot_rc.borrow_mut();
+                        let start_pan = s.pan_dip;
+                        s.drag = Some(DragDraft::Pan {
+                            start_dip: (x_dip, y_dip),
+                            start_pan,
+                        });
+                        let _ = SetCapture(hwnd);
+                        let _ = SetFocus(hwnd);
+                        Some(LRESULT(0))
+                    } else {
+                        let mut s = slot_rc.borrow_mut();
                         let (_, _, zoom) = s.canvas_transform();
-                        (
-                            s.active_tool,
-                            s.dip_to_doc(x_dip, y_dip),
-                            PALETTE[s.color_idx],
-                            s.stroke_px,
-                            zoom,
-                        )
-                    };
-                    if let Some(pt) = doc_pt {
-                        match tool {
-                            ActiveTool::Select => {
-                                let mut s = slot_rc.borrow_mut();
-                                if let Some((before, handle)) =
-                                    hit_test_selection_handle(&s, x_dip, y_dip)
-                                {
-                                    s.drag = Some(DragDraft::ResizeAnnotation {
-                                        current: before.clone(),
-                                        before,
-                                        handle,
-                                    });
+                        let pt_unclamped = s.dip_to_doc_unclamped(x_dip, y_dip);
+
+                        if s.active_edit.is_some() {
+                            let dwrite = s.dwrite.clone();
+                            let zone = s
+                                .active_edit
+                                .as_ref()
+                                .map_or(EditHitZone::Outside, |e| {
+                                    e.hit_test_zone(&dwrite, pt_unclamped, zoom)
+                                });
+                            match zone {
+                                EditHitZone::Interior => {
+                                    if let Some(ref mut edit) = s.active_edit {
+                                        let pos = edit.hit_test_caret(&dwrite, pt_unclamped);
+                                        edit.caret = pos;
+                                        if !shift_down {
+                                            edit.anchor = pos;
+                                        }
+                                        edit.preferred_x = None;
+                                        edit.caret_visible = true;
+                                    }
+                                    s.start_caret_timer();
+                                    s.drag = Some(DragDraft::TextSelect);
                                     let _ = SetCapture(hwnd);
-                                } else if let Some(hit_id) =
-                                    s.doc.hit_test_annotation(pt, 6.0 / zoom.max(0.1))
-                                {
-                                    s.selected_id = Some(hit_id);
-                                    if let Some(ann) =
-                                        s.doc.annotations.iter().find(|a| a.id() == hit_id).cloned()
-                                    {
-                                        s.drag = Some(DragDraft::MoveAnnotation {
-                                            current: ann.clone(),
-                                            before: ann,
-                                            origin_doc: pt,
+                                    let _ = s.render();
+                                }
+                                EditHitZone::MoveBorder => {
+                                    if let Some(ref edit) = s.active_edit {
+                                        let orig_origin = edit.origin;
+                                        s.drag = Some(DragDraft::TextMove {
+                                            start_doc: pt_unclamped,
+                                            orig_origin,
                                         });
                                         let _ = SetCapture(hwnd);
                                     }
-                                    let _ = s.render();
-                                } else {
-                                    s.selected_id = None;
+                                }
+                                EditHitZone::ResizeRight => {
+                                    if let Some(ref edit) = s.active_edit {
+                                        let orig_wrap_w = edit
+                                            .build_edit_layout(&dwrite)
+                                            .map(|(_, r)| (r.width() - TEXT_PAD_X * 2.0).max(40.0))
+                                            .unwrap_or(160.0);
+                                        s.drag = Some(DragDraft::TextResize {
+                                            start_doc_x: pt_unclamped.x,
+                                            orig_wrap_w,
+                                        });
+                                        let _ = SetCapture(hwnd);
+                                    }
+                                }
+                                EditHitZone::Outside => {
+                                    let was_empty = s
+                                        .active_edit
+                                        .as_ref()
+                                        .is_some_and(|e| e.content.trim().is_empty());
+                                    s.commit_active_edit(true);
+                                    if s.active_tool == ActiveTool::Text {
+                                        if let Some(pt) = s.dip_to_doc(x_dip, y_dip) {
+                                            if let Some(existing) =
+                                                find_text_annotation_at(&s.doc, pt)
+                                            {
+                                                s.spawn_existing_text_edit(existing, Some(pt));
+                                                s.drag = Some(DragDraft::TextSelect);
+                                                let _ = SetCapture(hwnd);
+                                            } else if was_empty {
+                                                s.spawn_new_text_edit(pt);
+                                                s.drag = Some(DragDraft::TextBoxCreate { start: pt });
+                                                let _ = SetCapture(hwnd);
+                                            }
+                                        }
+                                    }
                                     let _ = s.render();
                                 }
                             }
-                            ActiveTool::Text => {
-                                let existing = find_text_annotation_at(&slot_rc.borrow().doc, pt);
-                                let _ = spawn_editor_text(&slot_rc, pt, existing);
+                            let _ = SetFocus(hwnd);
+                        } else {
+                            let tool = s.active_tool;
+                            let color = PALETTE[s.color_idx];
+                            let stroke = s.stroke_px;
+                            if let Some(pt) = s.dip_to_doc(x_dip, y_dip) {
+                                match tool {
+                                    ActiveTool::Select => {
+                                        if let Some((before, handle)) =
+                                            hit_test_selection_handle(&s, x_dip, y_dip)
+                                        {
+                                            s.drag = Some(DragDraft::ResizeAnnotation {
+                                                current: before.clone(),
+                                                before,
+                                                handle,
+                                            });
+                                            let _ = SetCapture(hwnd);
+                                        } else if let Some(hit_id) =
+                                            s.doc.hit_test_annotation(pt, 6.0 / zoom.max(0.1))
+                                        {
+                                            s.selected_id = Some(hit_id);
+                                            if let Some(ann) = s
+                                                .doc
+                                                .annotations
+                                                .iter()
+                                                .find(|a| a.id() == hit_id)
+                                                .cloned()
+                                            {
+                                                s.drag = Some(DragDraft::MoveAnnotation {
+                                                    current: ann.clone(),
+                                                    before: ann,
+                                                    origin_doc: pt,
+                                                });
+                                                let _ = SetCapture(hwnd);
+                                            }
+                                            let _ = s.render();
+                                        } else {
+                                            s.selected_id = None;
+                                            let _ = s.render();
+                                        }
+                                    }
+                                    ActiveTool::Text => {
+                                        if let Some(existing) = find_text_annotation_at(&s.doc, pt)
+                                        {
+                                            s.spawn_existing_text_edit(existing, Some(pt));
+                                            s.drag = Some(DragDraft::TextSelect);
+                                            let _ = SetCapture(hwnd);
+                                        } else {
+                                            s.spawn_new_text_edit(pt);
+                                            s.drag = Some(DragDraft::TextBoxCreate { start: pt });
+                                            let _ = SetCapture(hwnd);
+                                        }
+                                        let _ = s.render();
+                                    }
+                                    ActiveTool::StepBadge => {
+                                        s.apply_command(EditCommand::AddAnnotation(
+                                            Annotation::StepBadge {
+                                                id: AnnotationId::new_v7(),
+                                                center: pt,
+                                                radius_px: step_badge_radius_from_stroke(stroke),
+                                                color,
+                                            },
+                                        ));
+                                        let _ = s.render();
+                                    }
+                                    ActiveTool::Freehand | ActiveTool::Highlighter => {
+                                        s.drag = Some(DragDraft::Poly {
+                                            tool,
+                                            points: vec![pt],
+                                        });
+                                        let _ = SetCapture(hwnd);
+                                    }
+                                    _ => {
+                                        s.drag = Some(DragDraft::TwoPoint {
+                                            tool,
+                                            start: pt,
+                                            end: pt,
+                                        });
+                                        let _ = SetCapture(hwnd);
+                                    }
+                                }
                             }
-                            ActiveTool::StepBadge => {
-                                let mut s = slot_rc.borrow_mut();
-                                s.apply_command(EditCommand::AddAnnotation(
-                                    Annotation::StepBadge {
-                                        id: AnnotationId::new_v7(),
-                                        center: pt,
-                                        radius_px: step_badge_radius_from_stroke(stroke),
-                                        color,
-                                    },
-                                ));
-                                let _ = s.render();
-                            }
-                            ActiveTool::Freehand | ActiveTool::Highlighter => {
-                                slot_rc.borrow_mut().drag = Some(DragDraft::Poly {
-                                    tool,
-                                    points: vec![pt],
-                                });
-                                let _ = SetCapture(hwnd);
-                            }
-                            _ => {
-                                slot_rc.borrow_mut().drag = Some(DragDraft::TwoPoint {
-                                    tool,
-                                    start: pt,
-                                    end: pt,
-                                });
-                                let _ = SetCapture(hwnd);
-                            }
+                            let _ = SetFocus(hwnd);
                         }
+                        Some(LRESULT(0))
                     }
-                    let _ = SetFocus(hwnd);
-                    Some(LRESULT(0))
-                }
                 }
             }
             WM_SETCURSOR => {
@@ -2710,6 +2638,25 @@ unsafe extern "system" fn editor_wnd_proc(
                             IDC_ARROW
                         } else if s.space_down || matches!(s.drag, Some(DragDraft::Pan { .. })) {
                             IDC_SIZEALL
+                        } else if let Some(ref edit) = s.active_edit {
+                            let (_, _, zoom) = s.canvas_transform();
+                            let pt_doc = s.dip_to_doc_unclamped(xd, yd);
+                            match edit.hit_test_zone(&s.dwrite, pt_doc, zoom) {
+                                EditHitZone::Interior => IDC_IBEAM,
+                                EditHitZone::MoveBorder => IDC_SIZEALL,
+                                EditHitZone::ResizeRight => IDC_SIZEWE,
+                                EditHitZone::Outside => {
+                                    if s.active_tool == ActiveTool::Text {
+                                        IDC_IBEAM
+                                    } else if s.active_tool == ActiveTool::Select {
+                                        IDC_ARROW
+                                    } else {
+                                        IDC_CROSS
+                                    }
+                                }
+                            }
+                        } else if s.active_tool == ActiveTool::Text {
+                            IDC_IBEAM
                         } else if s.active_tool == ActiveTool::Select {
                             IDC_ARROW
                         } else {
@@ -2748,12 +2695,20 @@ unsafe extern "system" fn editor_wnd_proc(
                         x: pt_unclamped.x.clamp(0.0, s.doc.base_image.width as f32),
                         y: pt_unclamped.y.clamp(0.0, s.doc.base_image.height as f32),
                     };
-                    let mut updated_pan = false;
+                    let dwrite = s.dwrite.clone();
                     let slider_px = if matches!(s.drag, Some(DragDraft::StrokeSlider { .. })) {
                         Some(s.stroke_from_slider_x(x_dip))
                     } else {
                         None
                     };
+                    enum EditMoveUpdate {
+                        None,
+                        BoxCreate { start: PointF },
+                        Select,
+                        Move { start_doc: PointF, orig_origin: PointF },
+                        Resize { start_doc_x: f32, orig_wrap_w: f32 },
+                    }
+                    let mut edit_update = EditMoveUpdate::None;
                     if let Some(ref mut draft) = s.drag {
                         match draft {
                             DragDraft::TwoPoint { end, .. } => *end = pt_clamped,
@@ -2788,12 +2743,10 @@ unsafe extern "system" fn editor_wnd_proc(
                                 start_dip,
                                 start_pan,
                             } => {
-                                let next_pan = (
+                                s.pan_dip = (
                                     start_pan.0 + (x_dip - start_dip.0),
                                     start_pan.1 + (y_dip - start_dip.1),
                                 );
-                                s.pan_dip = next_pan;
-                                updated_pan = true;
                             }
                             DragDraft::StrokeSlider {
                                 before_selected,
@@ -2804,13 +2757,74 @@ unsafe extern "system" fn editor_wnd_proc(
                                         before_selected.as_ref().map(|ann| ann.with_stroke_px(px));
                                 }
                             }
+                            DragDraft::TextBoxCreate { start } => {
+                                edit_update = EditMoveUpdate::BoxCreate { start: *start };
+                            }
+                            DragDraft::TextSelect => {
+                                edit_update = EditMoveUpdate::Select;
+                            }
+                            DragDraft::TextMove {
+                                start_doc,
+                                orig_origin,
+                            } => {
+                                edit_update = EditMoveUpdate::Move {
+                                    start_doc: *start_doc,
+                                    orig_origin: *orig_origin,
+                                };
+                            }
+                            DragDraft::TextResize {
+                                start_doc_x,
+                                orig_wrap_w,
+                            } => {
+                                edit_update = EditMoveUpdate::Resize {
+                                    start_doc_x: *start_doc_x,
+                                    orig_wrap_w: *orig_wrap_w,
+                                };
+                            }
                         }
                     }
                     if let Some(px) = slider_px {
                         s.stroke_px = px;
+                        if let Some(ref mut edit) = s.active_edit {
+                            edit.font_size_doc = text_font_size_from_stroke(px);
+                        }
                     }
-                    if updated_pan {
-                        sync_active_edit_geometry(&mut s);
+                    match edit_update {
+                        EditMoveUpdate::BoxCreate { start } => {
+                            if let Some(ref mut edit) = s.active_edit {
+                                let dx = (pt_clamped.x - start.x).abs();
+                                if dx >= 8.0 {
+                                    edit.origin.x = start.x.min(pt_clamped.x);
+                                    edit.wrap_width = Some((dx - TEXT_PAD_X * 2.0).max(40.0));
+                                }
+                            }
+                        }
+                        EditMoveUpdate::Select => {
+                            if let Some(ref mut edit) = s.active_edit {
+                                edit.caret = edit.hit_test_caret(&dwrite, pt_unclamped);
+                                edit.preferred_x = None;
+                                edit.caret_visible = true;
+                            }
+                        }
+                        EditMoveUpdate::Move {
+                            start_doc,
+                            orig_origin,
+                        } => {
+                            if let Some(ref mut edit) = s.active_edit {
+                                edit.origin.x = orig_origin.x + (pt_unclamped.x - start_doc.x);
+                                edit.origin.y = orig_origin.y + (pt_unclamped.y - start_doc.y);
+                            }
+                        }
+                        EditMoveUpdate::Resize {
+                            start_doc_x,
+                            orig_wrap_w,
+                        } => {
+                            if let Some(ref mut edit) = s.active_edit {
+                                edit.wrap_width =
+                                    Some((orig_wrap_w + (pt_unclamped.x - start_doc_x)).max(40.0));
+                            }
+                        }
+                        EditMoveUpdate::None => {}
                     }
                     let _ = s.render();
                 } else {
@@ -2859,20 +2873,32 @@ unsafe extern "system" fn editor_wnd_proc(
                 }
                 None
             }
-            WM_KEYDOWN => {
-                let has_edit = slot_rc.borrow().active_edit.is_some();
-                if has_edit {
+            WM_CHAR => {
+                let mut s = slot_rc.borrow_mut();
+                if let Some(ref mut edit) = s.active_edit {
+                    if edit.handle_wm_char(wparam.0 as u16) {
+                        edit.caret_visible = true;
+                        s.start_caret_timer();
+                        let _ = s.render();
+                    }
+                    Some(LRESULT(0))
+                } else {
                     None
+                }
+            }
+            WM_KEYDOWN => {
+                if slot_rc.borrow().active_edit.is_some() {
+                    handle_inline_text_keydown(&slot_rc, hwnd, wparam.0 as u16)
                 } else {
                     handle_editor_keydown(&slot_rc, wparam.0 as u16)
                 }
             }
             WM_CLOSE => {
-                commit_active_edit_slot(&slot_rc, true, false);
-                slot_rc
-                    .borrow_mut()
-                    .pending_events
-                    .push(EditorEvent::RequestClose);
+                {
+                    let mut s = slot_rc.borrow_mut();
+                    s.commit_active_edit(true);
+                    s.pending_events.push(EditorEvent::RequestClose);
+                }
                 Some(LRESULT(0))
             }
             WM_DESTROY => Some(LRESULT(0)),
@@ -2900,7 +2926,9 @@ fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
             let idx = idx.min(PALETTE.len() - 1);
             s.color_idx = idx;
             let color = PALETTE[idx];
-            if let Some(sel_id) = s.selected_id {
+            if let Some(ref mut edit) = s.active_edit {
+                edit.palette_color = color;
+            } else if let Some(sel_id) = s.selected_id {
                 if let Some(before) = s.doc.annotations.iter().find(|a| a.id() == sel_id).cloned() {
                     let after = before.with_color(color);
                     if after != before {
@@ -2912,6 +2940,43 @@ fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
         ToolbarItem::StrokeTrigger => {
             s.stroke_popover_open = !s.stroke_popover_open;
             s.hover_popover = None;
+        }
+        ToolbarItem::ToggleTextBackdrop => {
+            let next_style = s
+                .active_edit
+                .as_ref()
+                .map_or(s.text_style, |e| e.style)
+                .next();
+            s.text_style = next_style;
+            if let Some(ref mut edit) = s.active_edit {
+                edit.style = next_style;
+            } else if let Some(sel_id) = s.selected_id {
+                if let Some(before) = s.doc.annotations.iter().find(|a| a.id() == sel_id).cloned() {
+                    if let Annotation::Text {
+                        id,
+                        rect,
+                        content,
+                        font_size_px,
+                        color,
+                        bg,
+                    } = &before
+                    {
+                        let (_, pal_c) = TextStylePreset::from_annotation(*color, *bg);
+                        let (new_color, new_bg) = next_style.to_annotation_colors(pal_c);
+                        let after = Annotation::Text {
+                            id: *id,
+                            rect: *rect,
+                            content: content.clone(),
+                            font_size_px: *font_size_px,
+                            color: new_color,
+                            bg: new_bg,
+                        };
+                        if after != before {
+                            s.apply_command(EditCommand::ReplaceAnnotation { before, after });
+                        }
+                    }
+                }
+            }
         }
         ToolbarItem::ToggleRedactionStyle => {
             let next = match s.redaction_preset {
@@ -2970,7 +3035,11 @@ fn commit_drag_draft(s: &mut EditorSlot, draft: DragDraft) {
                 });
             }
         }
-        DragDraft::Pan { .. } => {}
+        DragDraft::Pan { .. }
+        | DragDraft::TextBoxCreate { .. }
+        | DragDraft::TextSelect
+        | DragDraft::TextMove { .. }
+        | DragDraft::TextResize { .. } => {}
         DragDraft::StrokeSlider {
             before_selected: Some(before),
             current_selected: Some(after),
@@ -3068,33 +3137,129 @@ fn commit_drag_draft(s: &mut EditorSlot, draft: DragDraft) {
     }
 }
 
+fn handle_inline_text_keydown(
+    slot_rc: &Rc<RefCell<EditorSlot>>,
+    hwnd: HWND,
+    key: u16,
+) -> Option<LRESULT> {
+    let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+    let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+
+    let mut s = slot_rc.borrow_mut();
+    if key == VK_ESCAPE.0 {
+        s.commit_active_edit(false);
+        let _ = s.render();
+        return Some(LRESULT(0));
+    }
+    if key == VK_RETURN.0 && ctrl_down {
+        s.commit_active_edit(true);
+        let _ = s.render();
+        return Some(LRESULT(0));
+    }
+
+    let dwrite = s.dwrite.clone();
+    let mut changed = false;
+    if let Some(ref mut edit) = s.active_edit {
+        match key {
+            k if k == VK_RETURN.0 => {
+                edit.insert_str("\n");
+                changed = true;
+            }
+            k if k == VK_BACK.0 => {
+                changed = edit.backspace(ctrl_down);
+            }
+            k if k == VK_DELETE.0 => {
+                changed = edit.delete_forward(ctrl_down);
+            }
+            k if k == VK_LEFT.0 => {
+                edit.move_left(shift_down, ctrl_down);
+                changed = true;
+            }
+            k if k == VK_RIGHT.0 => {
+                edit.move_right(shift_down, ctrl_down);
+                changed = true;
+            }
+            k if k == VK_UP.0 => {
+                edit.move_vertical(&dwrite, false, shift_down);
+                changed = true;
+            }
+            k if k == VK_DOWN.0 => {
+                edit.move_vertical(&dwrite, true, shift_down);
+                changed = true;
+            }
+            k if k == VK_HOME.0 => {
+                edit.move_home(shift_down, ctrl_down);
+                changed = true;
+            }
+            k if k == VK_END.0 => {
+                edit.move_end(shift_down, ctrl_down);
+                changed = true;
+            }
+            k if ctrl_down && k == b'A' as u16 => {
+                edit.select_all();
+                changed = true;
+            }
+            k if ctrl_down && k == b'C' as u16 => {
+                if edit.has_selection() {
+                    let txt = edit.selected_text().to_string();
+                    let _ = Win32Clipboard::new(hwnd).write_text(&txt);
+                }
+            }
+            k if ctrl_down && k == b'X' as u16 => {
+                if edit.has_selection() {
+                    let txt = edit.selected_text().to_string();
+                    if Win32Clipboard::new(hwnd).write_text(&txt).is_ok() {
+                        edit.insert_str("");
+                        changed = true;
+                    }
+                }
+            }
+            k if ctrl_down && k == b'V' as u16 => {
+                if let Ok(Some(txt)) = Win32Clipboard::new(hwnd).read_text() {
+                    edit.insert_str(&txt);
+                    changed = true;
+                }
+            }
+            k if ctrl_down && k == b'Z' as u16 => {
+                changed = if shift_down {
+                    edit.redo()
+                } else {
+                    edit.undo()
+                };
+            }
+            k if ctrl_down && k == b'Y' as u16 => {
+                changed = edit.redo();
+            }
+            _ => {}
+        }
+        if changed {
+            edit.caret_visible = true;
+        }
+    }
+    if changed {
+        s.start_caret_timer();
+        let _ = s.render();
+    }
+    Some(LRESULT(0))
+}
+
 fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<LRESULT> {
     let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
     let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
 
     if !ctrl_down && key == VK_RETURN.0 {
-        let edit_text_ann = {
-            let s = slot_rc.borrow();
-            if !s.private_deferred && !s.doc.has_pending_redactions() {
-                s.selected_id
-                    .and_then(|id| s.doc.annotations.iter().find(|a| a.id() == id))
-                    .and_then(|ann| match ann {
-                        Annotation::Text { rect, .. } => Some((
-                            PointF {
-                                x: rect.left,
-                                y: rect.top,
-                            },
-                            ann.clone(),
-                        )),
-                        _ => None,
-                    })
-            } else {
-                None
+        let mut s = slot_rc.borrow_mut();
+        if !s.private_deferred && !s.doc.has_pending_redactions() {
+            if let Some(ann) = s
+                .selected_id
+                .and_then(|id| s.doc.annotations.iter().find(|a| a.id() == id))
+                .filter(|ann| matches!(ann, Annotation::Text { .. }))
+                .cloned()
+            {
+                s.spawn_existing_text_edit(ann, None);
+                let _ = s.render();
+                return Some(LRESULT(0));
             }
-        };
-        if let Some((pt, ann)) = edit_text_ann {
-            let _ = spawn_editor_text(slot_rc, pt, Some(ann));
-            return Some(LRESULT(0));
         }
     }
 
@@ -3133,7 +3298,6 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
             }
             k if k == b'0' as u16 || k == 0x60 => {
                 s.reset_zoom();
-                sync_active_edit_geometry(&mut s);
                 let _ = s.render();
                 return Some(LRESULT(0));
             }
@@ -3144,7 +3308,6 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
                     (TOOLBAR_HEIGHT_DIP + win_h - STATUSBAR_HEIGHT_DIP) * 0.5,
                     1.2,
                 );
-                sync_active_edit_geometry(&mut s);
                 let _ = s.render();
                 return Some(LRESULT(0));
             }
@@ -3155,7 +3318,6 @@ fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<
                     (TOOLBAR_HEIGHT_DIP + win_h - STATUSBAR_HEIGHT_DIP) * 0.5,
                     1.0 / 1.2,
                 );
-                sync_active_edit_geometry(&mut s);
                 let _ = s.render();
                 return Some(LRESULT(0));
             }
@@ -3379,71 +3541,6 @@ fn draw_selection_overlay(
             };
             dc.FillEllipse(&circle, handle_fill_brush);
             dc.DrawEllipse(&circle, accent_brush, 1.75, None);
-        }
-    }
-}
-
-fn sync_active_edit_geometry(s: &mut EditorSlot) {
-    let (ox, oy, zoom) = s.canvas_transform();
-    let scale = s.dpi.max(96) as f32 / 96.0;
-    let editor_hwnd = s.hwnd;
-    let Some(ref mut edit) = s.active_edit else {
-        return;
-    };
-
-    let canvas_x_dip = ox + edit.doc_point.x * zoom;
-    let canvas_y_dip = oy + edit.doc_point.y * zoom;
-    let x_px = (canvas_x_dip * scale).round() as i32;
-    let y_px = (canvas_y_dip * scale).round() as i32;
-    let w_px = (edit.doc_box_w * zoom * scale).round().clamp(140.0, 520.0) as i32;
-    let h_px = (edit.doc_box_h * zoom * scale).round().clamp(44.0, 240.0) as i32;
-    let new_font_height = -((edit.font_size_doc * zoom * scale)
-        .round()
-        .clamp(12.0, 48.0) as i32);
-
-    let mut screen_tl = POINT { x: x_px, y: y_px };
-    unsafe {
-        let _ = ClientToScreen(editor_hwnd, &mut screen_tl);
-        let _ = MoveWindow(edit.host_hwnd, screen_tl.x, screen_tl.y, w_px, h_px, true);
-        let _ = MoveWindow(
-            edit.edit_hwnd,
-            2,
-            2,
-            (w_px - 4).max(16),
-            (h_px - 4).max(16),
-            true,
-        );
-
-        if new_font_height != edit.font_height_px {
-            let new_hfont = CreateFontW(
-                new_font_height,
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                DEFAULT_QUALITY.0 as u32,
-                FF_SWISS.0 as u32,
-                w!("Segoe UI"),
-            );
-            if !new_hfont.is_invalid() {
-                SendMessageW(
-                    edit.edit_hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
-                    WPARAM(new_hfont.0 as usize),
-                    LPARAM(1),
-                );
-                if !edit.hfont.is_invalid() {
-                    let _ = DeleteObject(edit.hfont);
-                }
-                edit.hfont = new_hfont;
-                edit.font_height_px = new_font_height;
-            }
         }
     }
 }

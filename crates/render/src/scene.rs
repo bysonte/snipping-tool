@@ -69,6 +69,10 @@ pub fn build_base_bitmap(
     }
 }
 
+pub const TEXT_PAD_X: f32 = 10.0;
+pub const TEXT_PAD_Y: f32 = 5.0;
+pub const TEXT_CORNER_RADIUS: f32 = 7.0;
+
 pub fn build_text_layout(
     dwrite: &IDWriteFactory,
     content: &str,
@@ -100,6 +104,23 @@ pub fn build_text_layout(
             )
             .map_err(|e| CoreError::DeviceLost(format!("CreateTextLayout failed: {e:?}")))
     }
+}
+
+pub fn measure_text_layout(
+    dwrite: &IDWriteFactory,
+    content: &str,
+    font_size_px: f32,
+    wrap_width: Option<f32>,
+) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS), CoreError> {
+    let max_w = wrap_width.unwrap_or(10_000.0).max(24.0);
+    let layout = build_text_layout(dwrite, content, font_size_px, max_w, 10_000.0)?;
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe {
+        layout
+            .GetMetrics(&mut metrics)
+            .map_err(|e| CoreError::DeviceLost(format!("GetMetrics text: {e:?}")))?;
+    }
+    Ok((layout, metrics))
 }
 
 pub fn render_document(
@@ -790,41 +811,13 @@ fn draw_step_badge(
     Ok(())
 }
 
-fn draw_text_annotation(
+pub fn draw_text_backdrop(
     dc: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
-    rect: RectF,
-    content: &str,
-    font_size_px: f32,
-    color: ColorRgba8,
+    box_rect: D2D_RECT_F,
     bg: TextBgStyle,
+    editing_hint: bool,
 ) -> Result<(), CoreError> {
-    if content.is_empty() {
-        return Ok(());
-    }
-    let layout = build_text_layout(
-        dwrite,
-        content,
-        font_size_px,
-        rect.width().max(80.0),
-        rect.height().max(font_size_px * 1.6),
-    )?;
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    unsafe {
-        layout
-            .GetMetrics(&mut metrics)
-            .map_err(|e| CoreError::DeviceLost(format!("GetMetrics text: {e:?}")))?;
-    }
-    let pad_x = 11.0f32;
-    let pad_y = 6.0f32;
-    let corner_r = 8.0f32;
-    let box_rect = D2D_RECT_F {
-        left: rect.left,
-        top: rect.top,
-        right: rect.left + metrics.width.max(20.0) + pad_x * 2.0,
-        bottom: rect.top + metrics.height.max(font_size_px) + pad_y * 2.0,
-    };
-
+    let corner_r = TEXT_CORNER_RADIUS;
     let draw_box_shadow_and_hairline = |dc: &ID2D1DeviceContext| -> Result<(), CoreError> {
         for (pad, dy, alpha) in [(4.5f32, 3.0f32, 16u8), (2.5, 1.8, 34), (1.0, 0.8, 54)] {
             let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
@@ -867,27 +860,46 @@ fn draw_text_annotation(
         Ok(())
     };
 
-    let text_brush = make_brush(dc, color)?;
-    let origin = D2D_POINT_2F {
-        x: rect.left + pad_x,
-        y: rect.top + pad_y,
-    };
-
     match bg {
         TextBgStyle::None => {
-            for (dy, alpha) in [(1.8f32, 60u8), (0.9, 135)] {
-                let ts_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+            if editing_hint {
+                let veil = make_brush(dc, ColorRgba8::new(15, 18, 25, 48))?;
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: box_rect,
+                    radiusX: corner_r,
+                    radiusY: corner_r,
+                };
                 unsafe {
-                    dc.DrawTextLayout(
-                        D2D_POINT_2F {
-                            x: origin.x,
-                            y: origin.y + dy,
-                        },
-                        &layout,
-                        &ts_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    );
+                    dc.FillRoundedRectangle(&rr, &veil);
                 }
+            }
+        }
+        TextBgStyle::Translucent(bg_c) => {
+            let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 28))?;
+            let sr = D2D_RECT_F {
+                left: box_rect.left - 1.5,
+                top: box_rect.top + 1.0,
+                right: box_rect.right + 1.5,
+                bottom: box_rect.bottom + 2.5,
+            };
+            let fill = make_brush(dc, bg_c)?;
+            let rim = make_brush(dc, ColorRgba8::new(255, 255, 255, 42))?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: box_rect,
+                radiusX: corner_r,
+                radiusY: corner_r,
+            };
+            unsafe {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: sr,
+                        radiusX: corner_r + 1.0,
+                        radiusY: corner_r + 1.0,
+                    },
+                    &shadow_brush,
+                );
+                dc.FillRoundedRectangle(&rr, &fill);
+                dc.DrawRoundedRectangle(&rr, &rim, 1.0, None);
             }
         }
         TextBgStyle::Pill(c) => {
@@ -903,18 +915,6 @@ fn draw_text_annotation(
                 dc.FillRoundedRectangle(&rr, &bg_brush);
                 dc.DrawRoundedRectangle(&rr, &inner_rim, 1.0, None);
             }
-            let ts_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 95))?;
-            unsafe {
-                dc.DrawTextLayout(
-                    D2D_POINT_2F {
-                        x: origin.x,
-                        y: origin.y + 0.75,
-                    },
-                    &layout,
-                    &ts_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
-            }
         }
         TextBgStyle::Outline(c) => {
             draw_box_shadow_and_hairline(dc)?;
@@ -929,6 +929,52 @@ fn draw_text_annotation(
                 dc.FillRoundedRectangle(&rr, &fill);
                 dc.DrawRoundedRectangle(&rr, &border, 1.75, None);
             }
+        }
+    }
+    Ok(())
+}
+
+pub fn draw_text_layout_with_shadow(
+    dc: &ID2D1DeviceContext,
+    layout: &IDWriteTextLayout,
+    origin: D2D_POINT_2F,
+    color: ColorRgba8,
+    bg: TextBgStyle,
+) -> Result<(), CoreError> {
+    match bg {
+        TextBgStyle::None => {
+            if color_luminance(color) > 190.0 {
+                let outline_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 95))?;
+                for (dx, dy) in [(-0.7f32, 0.0f32), (0.7, 0.0), (0.0, -0.7)] {
+                    unsafe {
+                        dc.DrawTextLayout(
+                            D2D_POINT_2F {
+                                x: origin.x + dx,
+                                y: origin.y + dy,
+                            },
+                            layout,
+                            &outline_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                }
+            }
+            for (dy, alpha) in [(1.5f32, 55u8), (0.8, 125)] {
+                let ts_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, alpha))?;
+                unsafe {
+                    dc.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: origin.x,
+                            y: origin.y + dy,
+                        },
+                        layout,
+                        &ts_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            }
+        }
+        TextBgStyle::Translucent(_) | TextBgStyle::Pill(_) | TextBgStyle::Outline(_) => {
             let ts_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 95))?;
             unsafe {
                 dc.DrawTextLayout(
@@ -936,7 +982,7 @@ fn draw_text_annotation(
                         x: origin.x,
                         y: origin.y + 0.75,
                     },
-                    &layout,
+                    layout,
                     &ts_brush,
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 );
@@ -944,15 +990,45 @@ fn draw_text_annotation(
         }
     }
 
+    let text_brush = make_brush(dc, color)?;
     unsafe {
         dc.DrawTextLayout(
             origin,
-            &layout,
+            layout,
             &text_brush,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
         );
     }
     Ok(())
+}
+
+fn draw_text_annotation(
+    dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    rect: RectF,
+    content: &str,
+    font_size_px: f32,
+    color: ColorRgba8,
+    bg: TextBgStyle,
+) -> Result<(), CoreError> {
+    if content.is_empty() {
+        return Ok(());
+    }
+    let wrap_w = (rect.width() - TEXT_PAD_X * 2.0).max(24.0);
+    let (layout, metrics) = measure_text_layout(dwrite, content, font_size_px, Some(wrap_w))?;
+    let box_rect = D2D_RECT_F {
+        left: rect.left,
+        top: rect.top,
+        right: rect.left + metrics.width.max(20.0) + TEXT_PAD_X * 2.0,
+        bottom: rect.top + metrics.height.max(font_size_px) + TEXT_PAD_Y * 2.0,
+    };
+
+    draw_text_backdrop(dc, box_rect, bg, false)?;
+    let origin = D2D_POINT_2F {
+        x: rect.left + TEXT_PAD_X,
+        y: rect.top + TEXT_PAD_Y,
+    };
+    draw_text_layout_with_shadow(dc, &layout, origin, color, bg)
 }
 
 fn make_brush(dc: &ID2D1DeviceContext, c: ColorRgba8) -> Result<ID2D1SolidColorBrush, CoreError> {
