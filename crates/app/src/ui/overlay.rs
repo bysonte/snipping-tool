@@ -11,19 +11,19 @@ use snip_core::state::{CaptureMode, CapturePrivacy};
 use snip_platform_win::capture_dxgi::AdapterBundle;
 use snip_platform_win::window_enum::{hit_test_window_with_bounds, CapturableWindow};
 use windows::core::w;
-use windows::core::HSTRING;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -40,14 +40,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_USERDATA, IDC_CROSS,
-    SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_USERDATA,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, SW_SHOW, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::ui::icons::{draw_icon, UiIcon};
 use crate::ui::{
-    create_brush, COLOR_ACCENT, COLOR_BG_ELEVATED, COLOR_BG_SURFACE, COLOR_BORDER_SUBTLE,
-    COLOR_MASK, COLOR_TEXT_PRIMARY,
+    create_brush, create_text_format, draw_aligned_text, draw_glass_panel, draw_soft_shadow,
+    draw_vertical_divider, measure_text_width, COLOR_ACCENT_BORDER, COLOR_ACCENT_BRIGHT,
+    COLOR_ACCENT_TINT, COLOR_BG_ELEVATED, COLOR_BG_SURFACE, COLOR_BORDER_STRONG,
+    COLOR_BORDER_SUBTLE, COLOR_DANGER, COLOR_DANGER_TINT, COLOR_GHOST_HOVER, COLOR_MASK,
+    COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_WARNING, COLOR_WARNING_BORDER,
+    COLOR_WARNING_TINT,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +72,16 @@ pub enum OverlayOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarButtonId {
+    RectMode,
+    WindowMode,
+    WindowBorders,
+    Fullscreen,
+    Timer3s,
+    Cancel,
+}
+
 #[derive(Default)]
 struct SharedOverlayState {
     layouts: Vec<LogicalMonitorLayout>,
@@ -73,6 +89,8 @@ struct SharedOverlayState {
     include_window_borders: bool,
     capturable_windows: Vec<CapturableWindow>,
     hovered_window_idx: Option<usize>,
+    hover_hit: Option<ToolbarButtonId>,
+    cursor_dip: Option<LogicalPoint>,
     is_dragging: bool,
     drag_start_dip: Option<LogicalPoint>,
     drag_current_dip: Option<LogicalPoint>,
@@ -224,97 +242,113 @@ struct MonitorOverlaySlot {
     shared: Rc<RefCell<SharedOverlayState>>,
 }
 
+struct ToolbarLayout {
+    bar: D2D_RECT_F,
+    div1_x: f32,
+    div2_x: f32,
+    buttons: Vec<(ToolbarButtonId, D2D_RECT_F)>,
+}
+
 impl MonitorOverlaySlot {
-    fn toolbar_rects(&self) -> (D2D_RECT_F, [D2D_RECT_F; 5], Option<D2D_RECT_F>) {
+    fn toolbar_layout(&self) -> ToolbarLayout {
         let scale = self.dpi.max(96) as f32 / 96.0;
         let width_dip = self.width_px as f32 / scale;
         let is_win_mode = self.shared.borrow().mode == CaptureMode::Window;
-        let extra_w = if is_win_mode { 104.0 } else { 0.0 };
-        let bar_w = 576.0f32 + extra_w;
-        let bar_h = 38.0f32;
+        let extra_w = if is_win_mode { 122.0 } else { 0.0 };
+        let bar_w = 508.0f32 + extra_w;
+        let bar_h = 46.0f32;
         let left = ((width_dip - bar_w) * 0.5).max(12.0);
-        let top = 16.0f32;
+        let top = 20.0f32;
+        let btn_t = top + 6.0;
+        let btn_b = top + bar_h - 6.0;
+
         let bar = D2D_RECT_F {
             left,
             top,
             right: left + bar_w,
             bottom: top + bar_h,
         };
-        let b_rect = D2D_RECT_F {
-            left: left + 8.0,
-            top: top + 5.0,
-            right: left + 106.0,
-            bottom: top + bar_h - 5.0,
+
+        let mut x = left + 8.0;
+        let mut buttons = Vec::with_capacity(6);
+        let add = |buttons: &mut Vec<(ToolbarButtonId, D2D_RECT_F)>,
+                   x: &mut f32,
+                   id: ToolbarButtonId,
+                   w: f32| {
+            buttons.push((
+                id,
+                D2D_RECT_F {
+                    left: *x,
+                    top: btn_t,
+                    right: *x + w,
+                    bottom: btn_b,
+                },
+            ));
+            *x += w + 4.0;
         };
-        let b_win = D2D_RECT_F {
-            left: left + 114.0,
-            top: top + 5.0,
-            right: left + 196.0,
-            bottom: top + bar_h - 5.0,
-        };
-        let (b_borders, right_cursor) = if is_win_mode {
-            let r = D2D_RECT_F {
-                left: left + 204.0,
-                top: top + 5.0,
-                right: left + 300.0,
-                bottom: top + bar_h - 5.0,
-            };
-            (Some(r), left + 308.0)
-        } else {
-            (None, left + 204.0)
-        };
-        let b_full = D2D_RECT_F {
-            left: right_cursor,
-            top: top + 5.0,
-            right: right_cursor + 152.0,
-            bottom: top + bar_h - 5.0,
-        };
-        let b_timer = D2D_RECT_F {
-            left: right_cursor + 160.0,
-            top: top + 5.0,
-            right: right_cursor + 248.0,
-            bottom: top + bar_h - 5.0,
-        };
-        let b_cancel = D2D_RECT_F {
-            left: right_cursor + 256.0,
-            top: top + 5.0,
-            right: left + bar_w - 8.0,
-            bottom: top + bar_h - 5.0,
-        };
-        (bar, [b_rect, b_win, b_full, b_timer, b_cancel], b_borders)
+
+        add(&mut buttons, &mut x, ToolbarButtonId::RectMode, 110.0);
+        add(&mut buttons, &mut x, ToolbarButtonId::WindowMode, 96.0);
+        add(&mut buttons, &mut x, ToolbarButtonId::Fullscreen, 100.0);
+
+        let div1_x = x + 3.0;
+        x += 11.0;
+
+        if is_win_mode {
+            add(&mut buttons, &mut x, ToolbarButtonId::WindowBorders, 118.0);
+        }
+        add(&mut buttons, &mut x, ToolbarButtonId::Timer3s, 68.0);
+
+        let div2_x = x + 3.0;
+        x += 11.0;
+
+        add(&mut buttons, &mut x, ToolbarButtonId::Cancel, 34.0);
+
+        ToolbarLayout {
+            bar,
+            div1_x,
+            div2_x,
+            buttons,
+        }
     }
 
-    fn hit_test_toolbar(&self, local_x_dip: f32, local_y_dip: f32) -> Option<ToolbarHit> {
+    fn hit_test_toolbar_btn(&self, local_x_dip: f32, local_y_dip: f32) -> Option<ToolbarButtonId> {
         if !self.is_primary_bar {
             return None;
         }
-        let (_, [b_rect, b_win, b_full, b_timer, b_cancel], b_borders) = self.toolbar_rects();
-        if in_rect(local_x_dip, local_y_dip, b_rect) {
-            return Some(ToolbarHit::SetMode(CaptureMode::Rect));
-        }
-        if in_rect(local_x_dip, local_y_dip, b_win) {
-            return Some(ToolbarHit::SetMode(CaptureMode::Window));
-        }
-        if let Some(br) = b_borders {
-            if in_rect(local_x_dip, local_y_dip, br) {
-                return Some(ToolbarHit::ToggleWindowBorders);
+        let tl = self.toolbar_layout();
+        for (id, rect) in tl.buttons {
+            if in_rect(local_x_dip, local_y_dip, rect) {
+                return Some(id);
             }
         }
-        if in_rect(local_x_dip, local_y_dip, b_full) {
-            return Some(ToolbarHit::Outcome(OverlayOutcome::Fullscreen));
-        }
-        if in_rect(local_x_dip, local_y_dip, b_timer) {
-            let st = self.shared.borrow();
-            return Some(ToolbarHit::Outcome(OverlayOutcome::StartTimer {
-                seconds: 3,
-                mode: st.mode,
-                privacy: st.initial_privacy,
-            }));
-        }
-        if in_rect(local_x_dip, local_y_dip, b_cancel) {
-            return Some(ToolbarHit::Outcome(OverlayOutcome::Cancelled));
-        }
         None
+    }
+
+    fn is_over_toolbar_bar(&self, local_x_dip: f32, local_y_dip: f32) -> bool {
+        if !self.is_primary_bar {
+            return false;
+        }
+        in_rect(local_x_dip, local_y_dip, self.toolbar_layout().bar)
+    }
+
+    fn hit_test_toolbar(&self, local_x_dip: f32, local_y_dip: f32) -> Option<ToolbarHit> {
+        let btn = self.hit_test_toolbar_btn(local_x_dip, local_y_dip)?;
+        Some(match btn {
+            ToolbarButtonId::RectMode => ToolbarHit::SetMode(CaptureMode::Rect),
+            ToolbarButtonId::WindowMode => ToolbarHit::SetMode(CaptureMode::Window),
+            ToolbarButtonId::WindowBorders => ToolbarHit::ToggleWindowBorders,
+            ToolbarButtonId::Fullscreen => ToolbarHit::Outcome(OverlayOutcome::Fullscreen),
+            ToolbarButtonId::Timer3s => {
+                let st = self.shared.borrow();
+                ToolbarHit::Outcome(OverlayOutcome::StartTimer {
+                    seconds: 3,
+                    mode: st.mode,
+                    privacy: st.initial_privacy,
+                })
+            }
+            ToolbarButtonId::Cancel => ToolbarHit::Outcome(OverlayOutcome::Cancelled),
+        })
     }
 
     fn render(
@@ -346,25 +380,67 @@ impl MonitorOverlaySlot {
         let width_dip = self.width_px as f32 / scale;
         let height_dip = self.height_px as f32 / scale;
 
-        let accent_brush = create_brush(&self.d2d_context, COLOR_ACCENT)?;
-        let text_brush = create_brush(&self.d2d_context, COLOR_TEXT_PRIMARY)?;
-        let surface_brush = create_brush(&self.d2d_context, COLOR_BG_SURFACE)?;
-        let elevated_brush = create_brush(&self.d2d_context, COLOR_BG_ELEVATED)?;
-        let border_brush = create_brush(&self.d2d_context, COLOR_BORDER_SUBTLE)?;
+        let accent_bright = create_brush(&self.d2d_context, COLOR_ACCENT_BRIGHT)?;
+        let accent_tint = create_brush(&self.d2d_context, COLOR_ACCENT_TINT)?;
+        let accent_border = create_brush(&self.d2d_context, COLOR_ACCENT_BORDER)?;
+        let ghost_hover = create_brush(&self.d2d_context, COLOR_GHOST_HOVER)?;
+        let danger_tint = create_brush(&self.d2d_context, COLOR_DANGER_TINT)?;
+        let danger_brush = create_brush(&self.d2d_context, COLOR_DANGER)?;
+        let text_primary = create_brush(&self.d2d_context, COLOR_TEXT_PRIMARY)?;
+        let text_secondary = create_brush(&self.d2d_context, COLOR_TEXT_SECONDARY)?;
         let mask_brush = create_brush(&self.d2d_context, COLOR_MASK)?;
+        let contrast_brush = create_brush(
+            &self.d2d_context,
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.45,
+            },
+        )?;
+        let guide_brush = create_brush(
+            &self.d2d_context,
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.22,
+            },
+        )?;
+        let warning_brush = create_brush(&self.d2d_context, COLOR_WARNING)?;
 
-        let font: IDWriteTextFormat = unsafe {
-            self.dwrite
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    13.0,
-                    w!("es-ES"),
-                )
-                .map_err(|e| CoreError::DeviceLost(format!("CreateTextFormat: {e:?}")))?
+        let btn_fmt = create_text_format(
+            &self.dwrite,
+            12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let badge_fmt = create_text_format(
+            &self.dwrite,
+            12.0,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let priv_fmt = create_text_format(
+            &self.dwrite,
+            12.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+
+        let (active_mode, include_borders, hover_hit, cursor_dip, initial_privacy, is_dragging) = {
+            let st = self.shared.borrow();
+            (
+                st.mode,
+                st.include_window_borders,
+                st.hover_hit,
+                st.cursor_dip,
+                st.initial_privacy,
+                st.is_dragging,
+            )
         };
 
         let global_sel_dip = highlight.map(|(r, _, _)| *r);
@@ -430,6 +506,18 @@ impl MonitorOverlaySlot {
                     },
                     &mask_brush,
                 );
+
+                self.d2d_context.DrawRectangle(
+                    &D2D_RECT_F {
+                        left: l - 1.0,
+                        top: t - 1.0,
+                        right: r + 1.0,
+                        bottom: b + 1.0,
+                    },
+                    &contrast_brush,
+                    1.5,
+                    None,
+                );
                 self.d2d_context.DrawRectangle(
                     &D2D_RECT_F {
                         left: l,
@@ -437,10 +525,42 @@ impl MonitorOverlaySlot {
                         right: r,
                         bottom: b,
                     },
-                    &accent_brush,
-                    2.0,
+                    &accent_bright,
+                    1.5,
                     None,
                 );
+
+                let arm = 10.0f32.min((r - l) * 0.35).min((b - t) * 0.35);
+                if arm >= 4.0 {
+                    let corners = [
+                        (l, t, 1.0f32, 1.0f32),
+                        (r, t, -1.0, 1.0),
+                        (l, b, 1.0, -1.0),
+                        (r, b, -1.0, -1.0),
+                    ];
+                    for (cx, cy, dx, dy) in corners {
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: cx, y: cy },
+                            D2D_POINT_2F {
+                                x: cx + arm * dx,
+                                y: cy,
+                            },
+                            &text_primary,
+                            2.5,
+                            None,
+                        );
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: cx, y: cy },
+                            D2D_POINT_2F {
+                                x: cx,
+                                y: cy + arm * dy,
+                            },
+                            &text_primary,
+                            2.5,
+                            None,
+                        );
+                    }
+                }
 
                 if let Some((gs, ref_dpi, win_title)) = highlight {
                     let ref_scale = ref_dpi.factor();
@@ -448,48 +568,46 @@ impl MonitorOverlaySlot {
                     let h_px = (gs.height() * ref_scale).round() as i32;
                     let text_str = match win_title {
                         Some(title) => {
-                            let short: String = title.chars().take(44).collect();
-                            format!("{w_px} x {h_px} px · {short}")
+                            let short: String = title.chars().take(42).collect();
+                            format!("{w_px} × {h_px} px  ·  {short}")
                         }
-                        None => format!("{w_px} x {h_px} px"),
+                        None => format!("{w_px} × {h_px} px"),
                     };
-                    let pill_w = if win_title.is_some() {
-                        380.0f32.min((width_dip - 16.0).max(160.0))
+                    let txt_w = measure_text_width(&self.dwrite, &text_str, &badge_fmt).ceil();
+                    let pill_w = (txt_w + 20.0).clamp(96.0, (width_dip - 24.0).max(120.0));
+                    let pill_h = 26.0f32;
+                    let pill_x = l.clamp(8.0, (width_dip - pill_w - 8.0).max(8.0));
+                    let pill_y = if t >= pill_h + 10.0 {
+                        t - pill_h - 6.0
+                    } else if b + pill_h + 10.0 <= height_dip {
+                        b + 6.0
                     } else {
-                        114.0
+                        (t + 8.0).clamp(8.0, (height_dip - pill_h - 8.0).max(8.0))
                     };
-                    let label = HSTRING::from(text_str);
-                    if let Ok(layout) =
-                        self.dwrite
-                            .CreateTextLayout(label.as_wide(), &font, pill_w - 14.0, 24.0)
-                    {
-                        let pill_y = if t >= 32.0 { t - 28.0 } else { b + 6.0 };
-                        self.d2d_context.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: l,
-                                    top: pill_y,
-                                    right: l + pill_w,
-                                    bottom: pill_y + 24.0,
-                                },
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            },
-                            &surface_brush,
-                        );
-                        self.d2d_context.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: l + 8.0,
-                                y: pill_y + 3.0,
-                            },
-                            &layout,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        );
-                    }
+                    let pill_rect = D2D_RECT_F {
+                        left: pill_x,
+                        top: pill_y,
+                        right: pill_x + pill_w,
+                        bottom: pill_y + pill_h,
+                    };
+                    let _ = draw_soft_shadow(&self.d2d_context, pill_rect, 7.0, 6.0);
+                    let _ = draw_glass_panel(
+                        &self.d2d_context,
+                        pill_rect,
+                        7.0,
+                        COLOR_BG_SURFACE,
+                        COLOR_BORDER_STRONG,
+                    );
+                    draw_aligned_text(
+                        &self.d2d_context,
+                        &self.dwrite,
+                        &text_str,
+                        &badge_fmt,
+                        pill_rect,
+                        &text_primary,
+                    );
                 }
             } else {
-                // Dim inactive overlay slightly to make crosshairs stand out
                 self.d2d_context.FillRectangle(
                     &D2D_RECT_F {
                         left: 0.0,
@@ -499,127 +617,209 @@ impl MonitorOverlaySlot {
                     },
                     &mask_brush,
                 );
+
+                if active_mode == CaptureMode::Rect && !is_dragging {
+                    if let Some(cp) = cursor_dip {
+                        let lr = self.layout.logical_rect_dip;
+                        if cp.x >= lr.left
+                            && cp.x <= lr.right
+                            && cp.y >= lr.top
+                            && cp.y <= lr.bottom
+                        {
+                            let lx = cp.x - self.layout.logical_rect_dip.left;
+                            let ly = cp.y - self.layout.logical_rect_dip.top;
+                            if !self.is_over_toolbar_bar(lx, ly) {
+                                self.d2d_context.DrawLine(
+                                    D2D_POINT_2F { x: lx, y: 0.0 },
+                                    D2D_POINT_2F {
+                                        x: lx,
+                                        y: height_dip,
+                                    },
+                                    &guide_brush,
+                                    1.0,
+                                    None,
+                                );
+                                self.d2d_context.DrawLine(
+                                    D2D_POINT_2F { x: 0.0, y: ly },
+                                    D2D_POINT_2F {
+                                        x: width_dip,
+                                        y: ly,
+                                    },
+                                    &guide_brush,
+                                    1.0,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
             if self.is_primary_bar {
-                let (active_mode, include_borders) = {
-                    let st = self.shared.borrow();
-                    (st.mode, st.include_window_borders)
-                };
-                let (bar, [b_rect, b_win, b_full, b_timer, b_cancel], b_borders) =
-                    self.toolbar_rects();
-                self.d2d_context.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: bar,
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    },
-                    &surface_brush,
+                let tl = self.toolbar_layout();
+                let _ = draw_soft_shadow(&self.d2d_context, tl.bar, 14.0, 14.0);
+                let _ = draw_glass_panel(
+                    &self.d2d_context,
+                    tl.bar,
+                    14.0,
+                    COLOR_BG_SURFACE,
+                    COLOR_BORDER_STRONG,
                 );
-                self.d2d_context.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: bar,
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    },
-                    &border_brush,
-                    1.0,
-                    None,
+                let _ = draw_vertical_divider(
+                    &self.d2d_context,
+                    tl.div1_x,
+                    tl.bar.top + 10.0,
+                    tl.bar.bottom - 10.0,
+                );
+                let _ = draw_vertical_divider(
+                    &self.d2d_context,
+                    tl.div2_x,
+                    tl.bar.top + 10.0,
+                    tl.bar.bottom - 10.0,
                 );
 
-                let mut draw_rects: Vec<(D2D_RECT_F, bool, &str)> = vec![
-                    (b_rect, active_mode == CaptureMode::Rect, "Rectángulo"),
-                    (b_win, active_mode == CaptureMode::Window, "Ventana"),
-                ];
-                if let Some(br) = b_borders {
-                    draw_rects.push((
-                        br,
-                        include_borders,
-                        if include_borders {
-                            "Con bordes"
-                        } else {
-                            "Sin sombras"
-                        },
-                    ));
-                }
-                draw_rects.push((b_full, false, "Pantalla completa"));
-                draw_rects.push((b_timer, false, "Temp. 3s"));
-                draw_rects.push((b_cancel, false, "Cancelar (Esc)"));
-
-                for (rect, is_active, txt) in draw_rects {
-                    self.d2d_context.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        },
-                        &elevated_brush,
-                    );
-                    if is_active {
-                        self.d2d_context.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect,
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            },
-                            &accent_brush,
-                            1.25,
-                            None,
-                        );
-                    }
-                    let h = HSTRING::from(txt);
-                    if let Ok(tl) = self.dwrite.CreateTextLayout(
-                        h.as_wide(),
-                        &font,
-                        (rect.right - rect.left - 8.0).max(20.0),
-                        24.0,
-                    ) {
-                        self.d2d_context.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: rect.left + 10.0,
-                                y: rect.top + 5.0,
-                            },
-                            &tl,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        );
-                    }
-                }
-
-                if self.shared.borrow().initial_privacy == CapturePrivacy::PrivateDeferred {
-                    let badge = D2D_RECT_F {
-                        left: bar.left,
-                        top: bar.bottom + 8.0,
-                        right: bar.right,
-                        bottom: bar.bottom + 34.0,
+                for (id, rect) in tl.buttons {
+                    let is_active = match id {
+                        ToolbarButtonId::RectMode => active_mode == CaptureMode::Rect,
+                        ToolbarButtonId::WindowMode => active_mode == CaptureMode::Window,
+                        ToolbarButtonId::WindowBorders => include_borders,
+                        _ => false,
                     };
+                    let is_hover = hover_hit == Some(id);
+                    let is_cancel = id == ToolbarButtonId::Cancel;
+
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    };
+
+                    if is_cancel {
+                        if is_hover {
+                            self.d2d_context.FillRoundedRectangle(&rr, &danger_tint);
+                        }
+                    } else if is_active {
+                        self.d2d_context.FillRoundedRectangle(&rr, &accent_tint);
+                        self.d2d_context
+                            .DrawRoundedRectangle(&rr, &accent_border, 1.0, None);
+                    } else if is_hover {
+                        self.d2d_context.FillRoundedRectangle(&rr, &ghost_hover);
+                    }
+
+                    let (icon, label_opt) = match id {
+                        ToolbarButtonId::RectMode => (UiIcon::Crop, Some("Rectángulo")),
+                        ToolbarButtonId::WindowMode => (UiIcon::Window, Some("Ventana")),
+                        ToolbarButtonId::Fullscreen => (UiIcon::Monitor, Some("Pantalla")),
+                        ToolbarButtonId::WindowBorders => (
+                            UiIcon::WindowBorders,
+                            Some(if include_borders {
+                                "Con bordes"
+                            } else {
+                                "Sin sombras"
+                            }),
+                        ),
+                        ToolbarButtonId::Timer3s => (UiIcon::Timer, Some("3 s")),
+                        ToolbarButtonId::Cancel => (UiIcon::Close, None),
+                    };
+
+                    let icon_brush = if is_cancel {
+                        if is_hover {
+                            &danger_brush
+                        } else {
+                            &text_secondary
+                        }
+                    } else if is_active {
+                        &accent_bright
+                    } else if is_hover {
+                        &text_primary
+                    } else {
+                        &text_secondary
+                    };
+
+                    let cy = (rect.top + rect.bottom) * 0.5;
+                    if let Some(lbl) = label_opt {
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            icon,
+                            rect.left + 16.0,
+                            cy,
+                            15.0,
+                            icon_brush,
+                        );
+                        let lbl_rect = D2D_RECT_F {
+                            left: rect.left + 28.0,
+                            top: rect.top,
+                            right: rect.right - 6.0,
+                            bottom: rect.bottom,
+                        };
+                        let txt_brush = if is_active || is_hover {
+                            &text_primary
+                        } else {
+                            &text_secondary
+                        };
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            lbl,
+                            &btn_fmt,
+                            lbl_rect,
+                            txt_brush,
+                        );
+                    } else {
+                        let cx = (rect.left + rect.right) * 0.5;
+                        let _ = draw_icon(&self.d2d_context, icon, cx, cy, 15.0, icon_brush);
+                    }
+                }
+
+                if initial_privacy == CapturePrivacy::PrivateDeferred {
+                    let badge_txt = "Modo privado · censurá antes de copiar al portapapeles";
+                    let tw = measure_text_width(&self.dwrite, badge_txt, &priv_fmt).ceil();
+                    let badge_w = (tw + 44.0).min((width_dip - 24.0).max(200.0));
+                    let badge_x = ((width_dip - badge_w) * 0.5).max(12.0);
+                    let badge = D2D_RECT_F {
+                        left: badge_x,
+                        top: tl.bar.bottom + 10.0,
+                        right: badge_x + badge_w,
+                        bottom: tl.bar.bottom + 38.0,
+                    };
+                    let _ = draw_soft_shadow(&self.d2d_context, badge, 10.0, 8.0);
+                    let _ = draw_glass_panel(
+                        &self.d2d_context,
+                        badge,
+                        10.0,
+                        COLOR_BG_SURFACE,
+                        COLOR_WARNING_BORDER,
+                    );
+                    let tint_bg = create_brush(&self.d2d_context, COLOR_WARNING_TINT)?;
                     self.d2d_context.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: badge,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+                            radiusX: 10.0,
+                            radiusY: 10.0,
                         },
-                        &surface_brush,
+                        &tint_bg,
                     );
-                    let priv_txt = HSTRING::from(
-                        "Modo privado: censura/edita antes de copiar al portapapeles",
+                    let _ = draw_icon(
+                        &self.d2d_context,
+                        UiIcon::Shield,
+                        badge.left + 18.0,
+                        (badge.top + badge.bottom) * 0.5,
+                        14.0,
+                        &warning_brush,
                     );
-                    if let Ok(tl) = self.dwrite.CreateTextLayout(
-                        priv_txt.as_wide(),
-                        &font,
-                        (badge.right - badge.left - 16.0).max(40.0),
-                        22.0,
-                    ) {
-                        self.d2d_context.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: badge.left + 12.0,
-                                y: badge.top + 4.0,
-                            },
-                            &tl,
-                            &accent_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        );
-                    }
+                    draw_aligned_text(
+                        &self.d2d_context,
+                        &self.dwrite,
+                        badge_txt,
+                        &priv_fmt,
+                        D2D_RECT_F {
+                            left: badge.left + 32.0,
+                            top: badge.top,
+                            right: badge.right - 12.0,
+                            bottom: badge.bottom,
+                        },
+                        &warning_brush,
+                    );
                 }
             }
 
@@ -633,6 +833,8 @@ impl MonitorOverlaySlot {
                 .map_err(|e| CoreError::DeviceLost(format!("overlay Present: {e:?}")))?;
         }
 
+        let _ = COLOR_BG_ELEVATED;
+        let _ = COLOR_BORDER_SUBTLE;
         Ok(())
     }
 }
@@ -991,50 +1193,110 @@ unsafe extern "system" fn overlay_wnd_proc(
                     Some(LRESULT(0))
                 }
             }
+            WM_SETCURSOR => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let mut local = pt;
+                let _ = ScreenToClient(hwnd, &mut local);
+                let (x_dip, y_dip) = {
+                    let s = slot_rc.borrow();
+                    let scale = s.dpi.max(96) as f32 / 96.0;
+                    (local.x as f32 / scale, local.y as f32 / scale)
+                };
+                let (btn_hit, over_bar, mode) = {
+                    let s = slot_rc.borrow();
+                    (
+                        s.hit_test_toolbar_btn(x_dip, y_dip),
+                        s.is_over_toolbar_bar(x_dip, y_dip),
+                        shared.borrow().mode,
+                    )
+                };
+                let cursor_id = if btn_hit.is_some() || (mode == CaptureMode::Window && !over_bar) {
+                    IDC_HAND
+                } else if over_bar {
+                    IDC_ARROW
+                } else {
+                    IDC_CROSS
+                };
+                if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                    SetCursor(cur);
+                }
+                Some(LRESULT(1))
+            }
             WM_MOUSEMOVE => {
+                let x_px = (lparam.0 & 0xffff) as i16 as f32;
+                let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+                let (local_x_dip, local_y_dip) = {
+                    let s = slot_rc.borrow();
+                    let scale = s.dpi.max(96) as f32 / 96.0;
+                    (x_px / scale, y_px / scale)
+                };
+                let next_btn_hit = slot_rc
+                    .borrow()
+                    .hit_test_toolbar_btn(local_x_dip, local_y_dip);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+
                 let (dragging, mode) = {
                     let st = shared.borrow();
                     (st.is_dragging, st.mode)
                 };
+
                 if dragging {
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
                     {
                         let mut st = shared.borrow_mut();
                         let cur_dip = st.screen_px_to_dip(pt);
                         st.drag_current_dip = Some(cur_dip);
+                        st.cursor_dip = Some(cur_dip);
+                        st.hover_hit = next_btn_hit;
                     }
                     shared.borrow().render_all();
                     Some(LRESULT(0))
                 } else if mode == CaptureMode::Window {
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
                     let changed = {
                         let mut st = shared.borrow_mut();
-                        let next_idx = hit_test_window_with_bounds(
-                            &st.capturable_windows,
-                            pt.x,
-                            pt.y,
-                            st.include_window_borders,
-                        )
-                        .and_then(|w| {
-                            st.capturable_windows
-                                .iter()
-                                .position(|c| c.hwnd_raw == w.hwnd_raw)
-                        });
-                        if next_idx != st.hovered_window_idx {
-                            st.hovered_window_idx = next_idx;
-                            true
+                        let cur_dip = st.screen_px_to_dip(pt);
+                        st.cursor_dip = Some(cur_dip);
+                        let over_bar = slot_rc
+                            .borrow()
+                            .is_over_toolbar_bar(local_x_dip, local_y_dip);
+                        let next_idx = if over_bar {
+                            None
                         } else {
-                            false
-                        }
+                            hit_test_window_with_bounds(
+                                &st.capturable_windows,
+                                pt.x,
+                                pt.y,
+                                st.include_window_borders,
+                            )
+                            .and_then(|w| {
+                                st.capturable_windows
+                                    .iter()
+                                    .position(|c| c.hwnd_raw == w.hwnd_raw)
+                            })
+                        };
+                        let hover_changed = next_btn_hit != st.hover_hit;
+                        let win_changed = next_idx != st.hovered_window_idx;
+                        st.hover_hit = next_btn_hit;
+                        st.hovered_window_idx = next_idx;
+                        hover_changed || win_changed
                     };
                     if changed {
                         shared.borrow().render_all();
                     }
                     Some(LRESULT(0))
                 } else {
-                    None
+                    let need_redraw = {
+                        let mut st = shared.borrow_mut();
+                        let cur_dip = st.screen_px_to_dip(pt);
+                        st.cursor_dip = Some(cur_dip);
+                        st.hover_hit = next_btn_hit;
+                        true
+                    };
+                    if need_redraw {
+                        shared.borrow().render_all();
+                    }
+                    Some(LRESULT(0))
                 }
             }
             WM_LBUTTONUP => {

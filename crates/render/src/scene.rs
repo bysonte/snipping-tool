@@ -508,10 +508,19 @@ fn draw_step_badge(
     step: u32,
 ) -> Result<(), CoreError> {
     let r = radius_px.max(11.0);
+    let shadow_brush = make_brush(dc, ColorRgba8::new(0, 0, 0, 72))?;
     let fill_brush = make_brush(dc, color)?;
-    let border_brush = make_brush(dc, ColorRgba8::new(255, 255, 255, 240))?;
+    let border_brush = make_brush(dc, ColorRgba8::new(255, 255, 255, 245))?;
     let text_brush = make_brush(dc, ColorRgba8::new(255, 255, 255, 255))?;
 
+    let shadow_ellipse = D2D1_ELLIPSE {
+        point: D2D_POINT_2F {
+            x: center.x,
+            y: center.y + 2.0,
+        },
+        radiusX: r + 1.5,
+        radiusY: r + 1.5,
+    };
     let ellipse = D2D1_ELLIPSE {
         point: D2D_POINT_2F {
             x: center.x,
@@ -545,6 +554,7 @@ fn draw_step_badge(
     };
 
     unsafe {
+        dc.FillEllipse(&shadow_ellipse, &shadow_brush);
         dc.FillEllipse(&ellipse, &fill_brush);
         dc.DrawEllipse(&ellipse, &border_brush, 2.0, None);
         dc.DrawTextLayout(
@@ -585,8 +595,8 @@ fn draw_text_annotation(
             .GetMetrics(&mut metrics)
             .map_err(|e| CoreError::DeviceLost(format!("GetMetrics text: {e:?}")))?;
     }
-    let pad_x = 8.0f32;
-    let pad_y = 4.0f32;
+    let pad_x = 10.0f32;
+    let pad_y = 5.0f32;
     let box_rect = D2D_RECT_F {
         left: rect.left,
         top: rect.top,
@@ -602,30 +612,30 @@ fn draw_text_annotation(
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: box_rect,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
                     },
                     &bg_brush,
                 );
             }
         }
         TextBgStyle::Outline(c) => {
-            let fill = make_brush(dc, ColorRgba8::new(15, 20, 28, 220))?;
+            let fill = make_brush(dc, ColorRgba8::new(20, 21, 24, 232))?;
             let border = make_brush(dc, c)?;
             unsafe {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: box_rect,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
                     },
                     &fill,
                 );
                 dc.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: box_rect,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
                     },
                     &border,
                     1.5,

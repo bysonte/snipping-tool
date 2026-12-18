@@ -291,7 +291,7 @@ impl DxgiCaptureService {
         let bundle = self.pool.adapter_bundle_for(Some(adapter_index))?;
 
         let acquire_start = Instant::now();
-        let tex = acquire_output_texture(bundle, adapter_index, output_index)?;
+        let tex = acquire_output_texture(bundle, adapter_index, output_index, mon.is_hdr)?;
         let acquire_ms = acquire_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -403,6 +403,7 @@ fn open_duplication(
     bundle: &AdapterBundle,
     adapter_index: u32,
     output_index: u32,
+    is_hdr: bool,
 ) -> Result<IDXGIOutputDuplication, CoreError> {
     let factory6: IDXGIFactory6 = bundle
         .dxgi_factory
@@ -422,7 +423,11 @@ fn open_duplication(
         .cast()
         .map_err(|e| CoreError::CaptureUnsupported(format!("IDXGIOutput5 unavailable: {e:?}")))?;
 
-    let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+    let formats = if is_hdr {
+        [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM]
+    } else {
+        [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
+    };
     unsafe {
         output5
             .DuplicateOutput1(&bundle.d3d_device, 0, &formats)
@@ -447,8 +452,9 @@ fn acquire_output_texture(
     bundle: &AdapterBundle,
     adapter_index: u32,
     output_index: u32,
+    is_hdr: bool,
 ) -> Result<ID3D11Texture2D, CoreError> {
-    let mut dupl = open_duplication(bundle, adapter_index, output_index)?;
+    let mut dupl = open_duplication(bundle, adapter_index, output_index, is_hdr)?;
     let mut recreated = false;
 
     for attempt in 0..4 {
@@ -503,7 +509,7 @@ fn acquire_output_texture(
             }
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST && !recreated => {
                 recreated = true;
-                dupl = open_duplication(bundle, adapter_index, output_index)?;
+                dupl = open_duplication(bundle, adapter_index, output_index, is_hdr)?;
             }
             Err(err) => {
                 return Err(CoreError::DeviceLost(format!(

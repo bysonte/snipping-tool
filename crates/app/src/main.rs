@@ -58,7 +58,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, RegisterClassExW, SetTimer, SetWindowLongPtrW, TranslateMessage,
-    GWL_USERDATA, MSG, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    GWL_USERDATA, MSG, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_POPUP,
 };
 
 const CARD_HIDE_TIMER_ID: usize = 201;
@@ -202,7 +203,7 @@ unsafe extern "system" fn host_wnd_proc(
                 st.pending_hotkeys.borrow_mut().push_back(wparam.0 as i32);
                 return LRESULT(0);
             }
-            WM_DISPLAYCHANGE => {
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 *st.pending_display_change.borrow_mut() = true;
                 return LRESULT(0);
             }

@@ -66,10 +66,10 @@ fn topology_cache_returns_active_monitors() {
 fn hdr_warp_tonemap_is_monotonic_and_mixed_dpi_stitch_aligns() {
     let warp = AdapterBundle::new_warp().expect("WARP adapter");
 
-    // 1. Verify monotonic HDR -> SDR tone mapping on scRGB luminance bands
+    // 1. Verify calibrated HDR -> SDR conversion on scRGB luminance bands (240 nits -> SDR white = 3.0)
     let width = 128u32;
     let height = 32u32;
-    let bands = [0.0f32, 1.0f32, 4.0f32, 10.0f32];
+    let bands = [0.0f32, 0.21586 * 3.0, 1.5f32, 3.0f32];
     let mut fp16 = Vec::with_capacity((width * height * 8) as usize);
     for _y in 0..height {
         for x in 0..width {
@@ -91,9 +91,35 @@ fn hdr_warp_tonemap_is_monotonic_and_mixed_dpi_stitch_aligns() {
         sdr[(row + 80) * 4 + 2],
         sdr[(row + 112) * 4 + 2],
     ];
+    assert_eq!(lumas[0], 0, "black band must stay 0, got {lumas:?}");
     assert!(
-        lumas[0] < lumas[1] && lumas[1] < lumas[2] && lumas[2] < lumas[3],
-        "expected strictly increasing SDR luma, got {lumas:?}"
+        (122..=134).contains(&lumas[1]),
+        "mid-gray band expected in 122..=134, got {lumas:?}"
+    );
+    assert!(
+        (182..=194).contains(&lumas[2]),
+        "50% linear band expected in 182..=194, got {lumas:?}"
+    );
+    assert!(
+        lumas[3] >= 253,
+        "SDR white band expected >= 253, got {lumas:?}"
+    );
+
+    // Also verify 80-nit baseline (raw=1000 -> SDR white = 1.0)
+    let mut fp16_80 = Vec::with_capacity((4 * 4 * 8) as usize);
+    let one = f32_to_f16(1.0).to_le_bytes();
+    for _ in 0..16 {
+        fp16_80.extend_from_slice(&one);
+        fp16_80.extend_from_slice(&one);
+        fp16_80.extend_from_slice(&one);
+        fp16_80.extend_from_slice(&one);
+    }
+    let (sdr_80, _) = tonemap_fp16_buffer(&warp.d2d_context, &fp16_80, 4, 4, 1000, 1000.0)
+        .expect("HDR WARP 80-nit baseline");
+    assert!(
+        sdr_80[2] >= 253,
+        "80-nit SDR white expected >= 253, got {}",
+        sdr_80[2]
     );
 
     // 2. Verify GPU stitch across 150% + 100% mixed-DPI virtual monitors

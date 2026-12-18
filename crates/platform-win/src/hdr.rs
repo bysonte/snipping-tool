@@ -8,20 +8,19 @@ use snip_core::geometry::StitchPlan;
 use snip_core::ports::{CoreError, MonitorFrame};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1ColorManagement, CLSID_D2D1HdrToneMap, CLSID_D2D1WhiteLevelAdjustment, ID2D1Bitmap1,
-    ID2D1ColorContext, ID2D1ColorContext1, ID2D1DeviceContext, ID2D1DeviceContext5, ID2D1Effect,
-    ID2D1Image, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT,
-    D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, D2D1_HDRTONEMAP_DISPLAY_MODE_SDR,
-    D2D1_HDRTONEMAP_PROP_DISPLAY_MODE, D2D1_HDRTONEMAP_PROP_INPUT_MAX_LUMINANCE,
-    D2D1_HDRTONEMAP_PROP_OUTPUT_MAX_LUMINANCE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_PRECISION,
-    D2D1_PROPERTY_TYPE_COLOR_CONTEXT, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
+    CLSID_D2D1ColorManagement, CLSID_D2D1WhiteLevelAdjustment, ID2D1Bitmap1, ID2D1ColorContext,
+    ID2D1ColorContext1, ID2D1DeviceContext, ID2D1DeviceContext5, ID2D1Effect, ID2D1Image,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_16BPC_FLOAT,
+    D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, D2D1_COLORMANAGEMENT_PROP_QUALITY,
+    D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, D2D1_COLORMANAGEMENT_QUALITY_BEST,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE_COLOR_CONTEXT,
+    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
     D2D1_WHITELEVELADJUSTMENT_PROP_INPUT_WHITE_LEVEL,
     D2D1_WHITELEVELADJUSTMENT_PROP_OUTPUT_WHITE_LEVEL,
 };
@@ -38,7 +37,7 @@ pub fn run_hdr_tonemap_graph(
     width: u32,
     height: u32,
     sdr_white_level_raw: u32,
-    max_luminance: f32,
+    _max_luminance: f32,
 ) -> Result<(Vec<u8>, f64), CoreError> {
     let start = Instant::now();
     let dc: ID2D1DeviceContext = d2d_context
@@ -47,17 +46,12 @@ pub fn run_hdr_tonemap_graph(
 
     let input_white_nits = 80.0f32;
     let output_white_nits = ((sdr_white_level_raw.max(1000) as f32) / 1000.0) * 80.0;
-    let max_lum = if max_luminance > 80.0 {
-        max_luminance
-    } else {
-        1000.0
-    };
 
     let fp16_supported =
         unsafe { dc.IsBufferPrecisionSupported(D2D1_BUFFER_PRECISION_16BPC_FLOAT) }.as_bool();
     let precision_bytes = (D2D1_BUFFER_PRECISION_16BPC_FLOAT.0 as u32).to_ne_bytes();
 
-    // 1. WhiteLevelAdjustment
+    // 1. WhiteLevelAdjustment: scale desktop SDR white down to 80-nit scRGB 1.0
     let white_adj: ID2D1Effect = unsafe {
         dc.CreateEffect(&CLSID_D2D1WhiteLevelAdjustment)
             .map_err(|e| CoreError::DeviceLost(format!("WhiteLevelAdjustment failed: {e:?}")))?
@@ -87,49 +81,12 @@ pub fn run_hdr_tonemap_graph(
             .map_err(|e| CoreError::DeviceLost(format!("WhiteLevel OUTPUT failed: {e:?}")))?;
     }
 
-    // 2. HdrToneMap
+    // 2. ColorManagement (scRGB G10 P709 -> sRGB G22 P709) directly without SDR luminance crushing
     let white_out: ID2D1Image = unsafe {
         white_adj
             .GetOutput()
             .map_err(|e| CoreError::DeviceLost(format!("WhiteLevel GetOutput failed: {e:?}")))?
     };
-    let tonemap: ID2D1Effect = unsafe {
-        dc.CreateEffect(&CLSID_D2D1HdrToneMap)
-            .map_err(|e| CoreError::DeviceLost(format!("HdrToneMap failed: {e:?}")))?
-    };
-    unsafe {
-        tonemap.SetInput(0, Some(&white_out), true);
-        if fp16_supported {
-            let _ = tonemap.SetValue(
-                D2D1_PROPERTY_PRECISION.0 as u32,
-                D2D1_PROPERTY_TYPE_ENUM,
-                &precision_bytes,
-            );
-        }
-        tonemap
-            .SetValue(
-                D2D1_HDRTONEMAP_PROP_INPUT_MAX_LUMINANCE.0 as u32,
-                D2D1_PROPERTY_TYPE_FLOAT,
-                &max_lum.to_ne_bytes(),
-            )
-            .map_err(|e| CoreError::DeviceLost(format!("HdrToneMap INPUT_MAX failed: {e:?}")))?;
-        tonemap
-            .SetValue(
-                D2D1_HDRTONEMAP_PROP_OUTPUT_MAX_LUMINANCE.0 as u32,
-                D2D1_PROPERTY_TYPE_FLOAT,
-                &80.0f32.to_ne_bytes(),
-            )
-            .map_err(|e| CoreError::DeviceLost(format!("HdrToneMap OUTPUT_MAX failed: {e:?}")))?;
-        tonemap
-            .SetValue(
-                D2D1_HDRTONEMAP_PROP_DISPLAY_MODE.0 as u32,
-                D2D1_PROPERTY_TYPE_ENUM,
-                &(D2D1_HDRTONEMAP_DISPLAY_MODE_SDR.0 as u32).to_ne_bytes(),
-            )
-            .map_err(|e| CoreError::DeviceLost(format!("HdrToneMap DISPLAY_MODE failed: {e:?}")))?;
-    }
-
-    // 3. ColorManagement (scRGB G10 P709 -> sRGB G22 P709)
     let src_cc: ID2D1ColorContext1 = unsafe {
         d2d_context
             .CreateColorContextFromDxgiColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
@@ -141,22 +98,22 @@ pub fn run_hdr_tonemap_graph(
             .map_err(|e| CoreError::DeviceLost(format!("dst ColorContext failed: {e:?}")))?
     };
 
-    let tonemap_out: ID2D1Image = unsafe {
-        tonemap
-            .GetOutput()
-            .map_err(|e| CoreError::DeviceLost(format!("HdrToneMap GetOutput failed: {e:?}")))?
-    };
     let color_mgmt: ID2D1Effect = unsafe {
         dc.CreateEffect(&CLSID_D2D1ColorManagement)
             .map_err(|e| CoreError::DeviceLost(format!("ColorManagement failed: {e:?}")))?
     };
     unsafe {
-        color_mgmt.SetInput(0, Some(&tonemap_out), true);
+        color_mgmt.SetInput(0, Some(&white_out), true);
         if fp16_supported {
             let _ = color_mgmt.SetValue(
                 D2D1_PROPERTY_PRECISION.0 as u32,
                 D2D1_PROPERTY_TYPE_ENUM,
                 &precision_bytes,
+            );
+            let _ = color_mgmt.SetValue(
+                D2D1_COLORMANAGEMENT_PROP_QUALITY.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM,
+                &(D2D1_COLORMANAGEMENT_QUALITY_BEST.0 as u32).to_ne_bytes(),
             );
         }
         set_effect_color_context(
@@ -269,7 +226,7 @@ pub fn tonemap_dxgi_texture(
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
         },
         dpiX: 96.0,
         dpiY: 96.0,
@@ -279,6 +236,19 @@ pub fn tonemap_dxgi_texture(
     let src_bmp = unsafe {
         d2d_context
             .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+            .or_else(|_| {
+                let fallback_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    ..Default::default()
+                };
+                d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&fallback_props))
+            })
             .map_err(|e| CoreError::DeviceLost(format!("CreateBitmapFromDxgiSurface: {e:?}")))?
     };
     let src_img: ID2D1Image = src_bmp
@@ -305,7 +275,7 @@ pub fn tonemap_fp16_buffer(
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
         },
         dpiX: 96.0,
         dpiY: 96.0,
@@ -319,6 +289,23 @@ pub fn tonemap_fp16_buffer(
                 width * 8,
                 &props,
             )
+            .or_else(|_| {
+                let fallback_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                d2d_context.CreateBitmap(
+                    D2D_SIZE_U { width, height },
+                    Some(fp16_bytes.as_ptr().cast()),
+                    width * 8,
+                    &fallback_props,
+                )
+            })
             .map_err(|e| CoreError::DeviceLost(format!("CreateBitmap FP16 failed: {e:?}")))?
     };
     let src_img: ID2D1Image = src_bmp

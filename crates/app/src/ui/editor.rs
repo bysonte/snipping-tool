@@ -18,17 +18,17 @@ use windows::core::{w, HSTRING};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -38,51 +38,58 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
-    InvalidateRect, ScreenToClient, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY,
-    FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    FrameRect, InvalidateRect, ScreenToClient, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_QUALITY, FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::EM_SETMARGINS;
+use windows::Win32::UI::Controls::{EM_SETMARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_SUBTRACT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, SystemParametersInfoW, CS_DBLCLKS, CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWL_USERDATA, IDC_ARROW, SPI_GETWORKAREA, SW_SHOW,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, CS_DBLCLKS, CW_USEDEFAULT, EC_LEFTMARGIN,
+    EC_RIGHTMARGIN, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWL_USERDATA, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_SIZEALL, SPI_GETWORKAREA, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_CREATE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
-    WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::coordinator::ActiveEditorSession;
+use crate::ui::icons::{draw_icon, UiIcon};
 use crate::ui::{
-    create_brush, enable_rounded_corners_if_supported, COLOR_ACCENT, COLOR_BG_ELEVATED,
-    COLOR_BG_ELEVATED_HOVER, COLOR_BG_SURFACE, COLOR_BORDER_SUBTLE, COLOR_DANGER, COLOR_TEXT_MUTED,
-    COLOR_TEXT_PRIMARY,
+    apply_modern_window_chrome, create_brush, create_text_format, draw_aligned_text,
+    draw_soft_shadow, draw_tooltip_pill, draw_vertical_divider, measure_text_width, COLOR_ACCENT,
+    COLOR_ACCENT_BORDER, COLOR_ACCENT_BRIGHT, COLOR_ACCENT_HOVER, COLOR_ACCENT_TINT,
+    COLOR_BG_ELEVATED, COLOR_BG_ELEVATED_HOVER, COLOR_BG_SURFACE_SOLID, COLOR_BORDER_STRONG,
+    COLOR_BORDER_SUBTLE, COLOR_CANVAS_BG, COLOR_CANVAS_DOT, COLOR_GHOST_HOVER, COLOR_SUCCESS,
+    COLOR_TEXT_DISABLED, COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_WARNING,
+    COLOR_WARNING_BORDER, COLOR_WARNING_TINT,
 };
 
-const TOOLBAR_HEIGHT_DIP: f32 = 54.0;
-const STATUSBAR_HEIGHT_DIP: f32 = 26.0;
-const CANVAS_PAD_DIP: f32 = 16.0;
+const TOOLBAR_HEIGHT_DIP: f32 = 56.0;
+const STATUSBAR_HEIGHT_DIP: f32 = 28.0;
+const CANVAS_PAD_DIP: f32 = 20.0;
 const EDIT_CTRL_ID: isize = 2001;
 const MIN_MANUAL_ZOOM: f32 = 0.15;
 const MAX_MANUAL_ZOOM: f32 = 8.0;
 const HANDLE_HALF_DIP: f32 = 4.5;
 
-const PALETTE: [ColorRgba8; 5] = [
+const PALETTE: [ColorRgba8; 6] = [
     ColorRgba8::new(239, 68, 68, 255),   // Red
-    ColorRgba8::new(56, 189, 248, 255),  // Cyan
-    ColorRgba8::new(250, 204, 21, 255),  // Yellow
-    ColorRgba8::new(34, 197, 94, 255),   // Green
+    ColorRgba8::new(250, 204, 21, 255),  // Amber/Yellow
+    ColorRgba8::new(34, 197, 94, 255),   // Emerald
+    ColorRgba8::new(59, 130, 246, 255),  // Blue
+    ColorRgba8::new(168, 85, 247, 255),  // Violet
     ColorRgba8::new(248, 250, 252, 255), // White
 ];
 
@@ -280,117 +287,233 @@ impl EditorSlot {
         }
     }
 
-    fn toolbar_buttons(&self) -> Vec<(ToolbarItem, &'static str, D2D_RECT_F)> {
+    fn toolbar_layout(
+        &self,
+    ) -> (
+        D2D_RECT_F,
+        f32,
+        f32,
+        Vec<(ToolbarItem, &'static str, D2D_RECT_F)>,
+    ) {
+        let (win_w, _) = self.window_dip_size();
         let mut items = Vec::new();
         let tools = [
-            (ActiveTool::Select, "V Sel"),
-            (ActiveTool::Text, "T Text"),
-            (ActiveTool::Arrow, "A Flecha"),
-            (ActiveTool::Rect, "R Rect"),
-            (ActiveTool::Ellipse, "O Elip"),
-            (ActiveTool::Line, "L Lín"),
-            (ActiveTool::Freehand, "P Lápiz"),
-            (ActiveTool::Highlighter, "H Res"),
-            (ActiveTool::StepBadge, "N Pasos"),
-            (ActiveTool::Redaction, "B Cens"),
-            (ActiveTool::Crop, "C Crop"),
+            ActiveTool::Select,
+            ActiveTool::Arrow,
+            ActiveTool::Rect,
+            ActiveTool::Ellipse,
+            ActiveTool::Line,
+            ActiveTool::Freehand,
+            ActiveTool::Highlighter,
+            ActiveTool::Text,
+            ActiveTool::StepBadge,
+            ActiveTool::Redaction,
+            ActiveTool::Crop,
         ];
 
-        let mut x = 8.0f32;
-        let top = 10.0f32;
-        let h = 32.0f32;
-        for (tool, label) in tools {
-            let w = match tool {
-                ActiveTool::Select => 46.0,
-                ActiveTool::Arrow | ActiveTool::StepBadge => 58.0,
-                ActiveTool::Freehand | ActiveTool::Redaction => 54.0,
-                _ => 50.0,
-            };
+        let tray_left = 12.0f32;
+        let tray_top = 8.0f32;
+        let tray_bottom = 48.0f32;
+        let mut x = tray_left + 4.0;
+        let btn_top = 12.0f32;
+        let btn_h = 32.0f32;
+        for tool in tools {
             items.push((
                 ToolbarItem::Tool(tool),
-                label,
+                "",
                 D2D_RECT_F {
                     left: x,
-                    top,
-                    right: x + w,
-                    bottom: top + h,
+                    top: btn_top,
+                    right: x + 32.0,
+                    bottom: btn_top + btn_h,
                 },
             ));
-            x += w + 3.0;
+            x += 34.0;
         }
+        let tray_rect = D2D_RECT_F {
+            left: tray_left,
+            top: tray_top,
+            right: x + 2.0,
+            bottom: tray_bottom,
+        };
+        x = tray_rect.right + 10.0;
+        let div1_x = x;
+        x += 10.0;
 
-        // Color swatches
-        x += 4.0;
+        // Color swatches (24x24 hitboxes)
         for (idx, _) in PALETTE.iter().enumerate() {
             items.push((
                 ToolbarItem::Color(idx),
                 "",
                 D2D_RECT_F {
                     left: x,
-                    top: top + 7.0,
-                    right: x + 18.0,
-                    bottom: top + 25.0,
+                    top: btn_top + 4.0,
+                    right: x + 24.0,
+                    bottom: btn_top + 28.0,
                 },
             ));
-            x += 21.0;
+            x += 25.0;
         }
 
-        // Stroke selector
-        x += 3.0;
-        for (idx, label) in [(3u8, "3px"), (5u8, "5px"), (8u8, "8px")] {
+        x += 6.0;
+        let div2_x = x;
+        x += 10.0;
+
+        // Stroke selector (28x28)
+        for s in [3u8, 5u8, 8u8] {
             items.push((
-                ToolbarItem::Stroke(idx),
-                label,
+                ToolbarItem::Stroke(s),
+                "",
                 D2D_RECT_F {
                     left: x,
-                    top,
-                    right: x + 33.0,
-                    bottom: top + h,
+                    top: btn_top + 2.0,
+                    right: x + 28.0,
+                    bottom: btn_top + 30.0,
                 },
             ));
-            x += 35.0;
+            x += 30.0;
         }
 
-        // Actions
-        x += 4.0;
-        let mut add_btn = |item: ToolbarItem, label: &'static str, w: f32| {
-            items.push((
-                item,
-                label,
-                D2D_RECT_F {
-                    left: x,
-                    top,
-                    right: x + w,
-                    bottom: top + h,
-                },
-            ));
-            x += w + 3.0;
-        };
         if self.active_tool == ActiveTool::Redaction
             || self.private_deferred
             || self.doc.has_pending_redactions()
         {
+            x += 6.0;
             let lbl = match self.redaction_preset {
                 RedactionPreset::Solid => "Sólido",
                 RedactionPreset::Mosaic => "Mosaico",
             };
-            add_btn(ToolbarItem::ToggleRedactionStyle, lbl, 56.0);
-        }
-        add_btn(ToolbarItem::Undo, "↶", 26.0);
-        add_btn(ToolbarItem::Redo, "↷", 26.0);
-        if self.doc.crop_rect.is_some() {
-            add_btn(ToolbarItem::ClearCrop, "✕ Crop", 54.0);
-        }
-        add_btn(ToolbarItem::CopyImage, "Copiar", 50.0);
-        add_btn(ToolbarItem::CopyPath, "Ruta", 40.0);
-        if !self.private_deferred && !self.doc.has_pending_redactions() {
-            add_btn(ToolbarItem::DragFile, "Arrastrar", 60.0);
-        }
-        if self.private_deferred || self.doc.has_pending_redactions() {
-            add_btn(ToolbarItem::ConfirmPrivate, "Confirmar", 70.0);
+            items.push((
+                ToolbarItem::ToggleRedactionStyle,
+                lbl,
+                D2D_RECT_F {
+                    left: x,
+                    top: btn_top,
+                    right: x + 84.0,
+                    bottom: btn_top + btn_h,
+                },
+            ));
+            x += 88.0;
         }
 
-        items
+        // Right-aligned action cluster
+        let show_clear_crop = self.doc.crop_rect.is_some();
+        let show_drag = !self.private_deferred && !self.doc.has_pending_redactions();
+        let show_confirm = self.private_deferred || self.doc.has_pending_redactions();
+
+        let mut right_w = 30.0 + 3.0 + 30.0 + 10.0 + 68.0 + 6.0 + 84.0; // Undo + Redo + gap + Ruta + Copiar
+        if show_clear_crop {
+            right_w += 104.0 + 6.0;
+        }
+        if show_drag {
+            right_w += 92.0 + 6.0;
+        }
+        if show_confirm {
+            right_w += 104.0 + 6.0;
+        }
+
+        let mut rx = (win_w - 12.0 - right_w).max(x + 10.0);
+
+        items.push((
+            ToolbarItem::Undo,
+            "",
+            D2D_RECT_F {
+                left: rx,
+                top: btn_top + 1.0,
+                right: rx + 30.0,
+                bottom: btn_top + 31.0,
+            },
+        ));
+        rx += 33.0;
+        items.push((
+            ToolbarItem::Redo,
+            "",
+            D2D_RECT_F {
+                left: rx,
+                top: btn_top + 1.0,
+                right: rx + 30.0,
+                bottom: btn_top + 31.0,
+            },
+        ));
+        rx += 39.0;
+
+        let mut add_right = |item: ToolbarItem, label: &'static str, w: f32| {
+            items.push((
+                item,
+                label,
+                D2D_RECT_F {
+                    left: rx,
+                    top: btn_top,
+                    right: rx + w,
+                    bottom: btn_top + btn_h,
+                },
+            ));
+            rx += w + 6.0;
+        };
+
+        if show_clear_crop {
+            add_right(ToolbarItem::ClearCrop, "Quitar recorte", 104.0);
+        }
+        add_right(ToolbarItem::CopyPath, "Ruta", 68.0);
+        if show_drag {
+            add_right(ToolbarItem::DragFile, "Arrastrar", 92.0);
+        }
+        if show_confirm {
+            add_right(ToolbarItem::CopyImage, "Copiar", 84.0);
+            add_right(ToolbarItem::ConfirmPrivate, "Confirmar", 104.0);
+        } else {
+            add_right(ToolbarItem::CopyImage, "Copiar", 84.0);
+        }
+
+        (tray_rect, div1_x, div2_x, items)
+    }
+
+    fn toolbar_buttons(&self) -> Vec<(ToolbarItem, &'static str, D2D_RECT_F)> {
+        self.toolbar_layout().3
+    }
+
+    fn is_item_enabled(&self, item: ToolbarItem) -> bool {
+        match item {
+            ToolbarItem::Undo => self.commands.undo_len() > 0,
+            ToolbarItem::Redo => self.commands.redo_len() > 0,
+            _ => true,
+        }
+    }
+
+    fn tooltip_for_item(&self, item: ToolbarItem) -> (&'static str, Option<&'static str>) {
+        match item {
+            ToolbarItem::Tool(ActiveTool::Select) => ("Seleccionar", Some("V")),
+            ToolbarItem::Tool(ActiveTool::Text) => ("Texto", Some("T")),
+            ToolbarItem::Tool(ActiveTool::Arrow) => ("Flecha", Some("A")),
+            ToolbarItem::Tool(ActiveTool::Rect) => ("Rectángulo", Some("R")),
+            ToolbarItem::Tool(ActiveTool::Ellipse) => ("Elipse", Some("O")),
+            ToolbarItem::Tool(ActiveTool::Line) => ("Línea", Some("L")),
+            ToolbarItem::Tool(ActiveTool::Freehand) => ("Lápiz", Some("P")),
+            ToolbarItem::Tool(ActiveTool::Highlighter) => ("Resaltador", Some("H")),
+            ToolbarItem::Tool(ActiveTool::StepBadge) => ("Pasos numerados", Some("N")),
+            ToolbarItem::Tool(ActiveTool::Redaction) => ("Censura", Some("B")),
+            ToolbarItem::Tool(ActiveTool::Crop) => ("Recortar", Some("C")),
+            ToolbarItem::Color(0) => ("Rojo", None),
+            ToolbarItem::Color(1) => ("Amarillo", None),
+            ToolbarItem::Color(2) => ("Verde", None),
+            ToolbarItem::Color(3) => ("Azul", None),
+            ToolbarItem::Color(4) => ("Violeta", None),
+            ToolbarItem::Color(_) => ("Blanco", None),
+            ToolbarItem::Stroke(3) => ("Grosor 3 px", None),
+            ToolbarItem::Stroke(5) => ("Grosor 5 px", None),
+            ToolbarItem::Stroke(_) => ("Grosor 8 px", None),
+            ToolbarItem::ToggleRedactionStyle => match self.redaction_preset {
+                RedactionPreset::Solid => ("Cambiar censura a Mosaico", None),
+                RedactionPreset::Mosaic => ("Cambiar censura a Sólido", None),
+            },
+            ToolbarItem::Undo => ("Deshacer", Some("Ctrl+Z")),
+            ToolbarItem::Redo => ("Rehacer", Some("Ctrl+Y")),
+            ToolbarItem::ClearCrop => ("Quitar recorte", None),
+            ToolbarItem::CopyImage => ("Copiar imagen", Some("Ctrl+C")),
+            ToolbarItem::CopyPath => ("Copiar ruta", None),
+            ToolbarItem::DragFile => ("Arrastrar archivo", None),
+            ToolbarItem::ConfirmPrivate => ("Confirmar y publicar", Some("Enter")),
+        }
     }
 
     fn hit_test_toolbar(&self, x_dip: f32, y_dip: f32) -> Option<ToolbarItem> {
@@ -557,41 +680,57 @@ impl EditorSlot {
         let win_h = self.height_px as f32 / scale;
         let (ox, oy, zoom) = self.canvas_transform();
 
-        let bg_brush = create_brush(&self.d2d_context, COLOR_BG_SURFACE)?;
+        let surface_brush = create_brush(&self.d2d_context, COLOR_BG_SURFACE_SOLID)?;
         let elev_brush = create_brush(&self.d2d_context, COLOR_BG_ELEVATED)?;
         let hover_brush = create_brush(&self.d2d_context, COLOR_BG_ELEVATED_HOVER)?;
+        let ghost_hover = create_brush(&self.d2d_context, COLOR_GHOST_HOVER)?;
         let accent_brush = create_brush(&self.d2d_context, COLOR_ACCENT)?;
+        let accent_hover_brush = create_brush(&self.d2d_context, COLOR_ACCENT_HOVER)?;
+        let accent_bright = create_brush(&self.d2d_context, COLOR_ACCENT_BRIGHT)?;
+        let accent_tint = create_brush(&self.d2d_context, COLOR_ACCENT_TINT)?;
+        let accent_border = create_brush(&self.d2d_context, COLOR_ACCENT_BORDER)?;
         let border_brush = create_brush(&self.d2d_context, COLOR_BORDER_SUBTLE)?;
+        let border_strong = create_brush(&self.d2d_context, COLOR_BORDER_STRONG)?;
         let text_brush = create_brush(&self.d2d_context, COLOR_TEXT_PRIMARY)?;
+        let secondary_brush = create_brush(&self.d2d_context, COLOR_TEXT_SECONDARY)?;
         let muted_brush = create_brush(&self.d2d_context, COLOR_TEXT_MUTED)?;
-        let danger_brush = create_brush(&self.d2d_context, COLOR_DANGER)?;
+        let disabled_brush = create_brush(&self.d2d_context, COLOR_TEXT_DISABLED)?;
+        let success_brush = create_brush(&self.d2d_context, COLOR_SUCCESS)?;
+        let warning_brush = create_brush(&self.d2d_context, COLOR_WARNING)?;
+        let warning_tint = create_brush(&self.d2d_context, COLOR_WARNING_TINT)?;
+        let warning_border = create_brush(&self.d2d_context, COLOR_WARNING_BORDER)?;
+        let dot_brush = create_brush(&self.d2d_context, COLOR_CANVAS_DOT)?;
+        let doc_frame_brush = create_brush(
+            &self.d2d_context,
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.11,
+            },
+        )?;
 
-        let btn_font: IDWriteTextFormat = unsafe {
-            self.dwrite
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    12.0,
-                    w!("es-ES"),
-                )
-                .map_err(|e| CoreError::DeviceLost(format!("editor btn font: {e:?}")))?
-        };
-        let status_font: IDWriteTextFormat = unsafe {
-            self.dwrite
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    11.5,
-                    w!("es-ES"),
-                )
-                .map_err(|e| CoreError::DeviceLost(format!("editor status font: {e:?}")))?
-        };
+        let btn_fmt = create_text_format(
+            &self.dwrite,
+            12.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let status_fmt = create_text_format(
+            &self.dwrite,
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let status_right_fmt = create_text_format(
+            &self.dwrite,
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
 
         let doc_transform = Matrix3x2 {
             M11: zoom,
@@ -610,23 +749,53 @@ impl EditorSlot {
             right: win_w,
             bottom: status_top.max(TOOLBAR_HEIGHT_DIP + 1.0),
         };
+        let doc_rect_dip = D2D_RECT_F {
+            left: ox,
+            top: oy,
+            right: ox + self.doc.base_image.width as f32 * zoom,
+            bottom: oy + self.doc.base_image.height as f32 * zoom,
+        };
+
+        let (tray_rect, div1_x, div2_x, buttons) = self.toolbar_layout();
+        let hovered_tooltip = self.hover_item.and_then(|it| {
+            buttons
+                .iter()
+                .find(|(b, _, _)| *b == it)
+                .map(|(_, _, r)| (it, *r))
+        });
 
         unsafe {
             self.d2d_context.SetTarget(&target_bmp);
             self.d2d_context.SetDpi(self.dpi as f32, self.dpi as f32);
             self.d2d_context.BeginDraw();
-            self.d2d_context.Clear(Some(
-                &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                    r: 0.05,
-                    g: 0.06,
-                    b: 0.08,
-                    a: 1.0,
-                },
-            ));
+            self.d2d_context.Clear(Some(&COLOR_CANVAS_BG));
 
             // Canvas document in fitted/manual zoom & pan, clipped between toolbar & status bar
             self.d2d_context
                 .PushAxisAlignedClip(&canvas_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+            // Subtle 28px studio dot grid
+            let step = 28.0f32;
+            let mut gx = 14.0f32;
+            while gx < win_w {
+                let mut gy = TOOLBAR_HEIGHT_DIP + 14.0;
+                while gy < status_top {
+                    self.d2d_context.FillRectangle(
+                        &D2D_RECT_F {
+                            left: gx - 0.75,
+                            top: gy - 0.75,
+                            right: gx + 0.75,
+                            bottom: gy + 0.75,
+                        },
+                        &dot_brush,
+                    );
+                    gy += step;
+                }
+                gx += step;
+            }
+
+            let _ = draw_soft_shadow(&self.d2d_context, doc_rect_dip, 2.0, 16.0);
+
             self.d2d_context.SetTransform(&doc_transform);
             let render_res = render_document(
                 &self.d2d_context,
@@ -636,6 +805,9 @@ impl EditorSlot {
                 RenderMode::Interactive,
             );
             self.d2d_context.SetTransform(&identity);
+            self.d2d_context
+                .DrawRectangle(&doc_rect_dip, &doc_frame_brush, 1.0, None);
+
             if render_res.is_ok() {
                 if let Some(sel_id) = self.selected_id {
                     if let Some(ann) = preview_doc.annotations.iter().find(|a| a.id() == sel_id) {
@@ -643,8 +815,9 @@ impl EditorSlot {
                             &self.d2d_context,
                             self,
                             ann,
-                            &accent_brush,
+                            &accent_bright,
                             &text_brush,
+                            &surface_brush,
                         );
                     }
                 }
@@ -660,7 +833,7 @@ impl EditorSlot {
                     right: win_w,
                     bottom: TOOLBAR_HEIGHT_DIP,
                 },
-                &bg_brush,
+                &surface_brush,
             );
             self.d2d_context.DrawLine(
                 D2D_POINT_2F {
@@ -676,93 +849,403 @@ impl EditorSlot {
                 None,
             );
 
-            for (item, label, rect) in self.toolbar_buttons() {
+            // Recessed tool tray pill
+            let tray_rr = D2D1_ROUNDED_RECT {
+                rect: tray_rect,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            self.d2d_context.FillRoundedRectangle(&tray_rr, &elev_brush);
+            self.d2d_context
+                .DrawRoundedRectangle(&tray_rr, &border_brush, 1.0, None);
+
+            let _ = draw_vertical_divider(&self.d2d_context, div1_x, 14.0, 42.0);
+            let _ = draw_vertical_divider(&self.d2d_context, div2_x, 14.0, 42.0);
+
+            for (item, label, rect) in buttons {
+                let enabled = self.is_item_enabled(item);
+                let hovered = enabled && self.hover_item == Some(item);
                 match item {
                     ToolbarItem::Color(idx) => {
                         let c = PALETTE[idx];
                         let sw_brush = create_brush(
                             &self.d2d_context,
-                            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                            D2D1_COLOR_F {
                                 r: f32::from(c.r) / 255.0,
                                 g: f32::from(c.g) / 255.0,
                                 b: f32::from(c.b) / 255.0,
                                 a: 1.0,
                             },
                         )?;
-                        self.d2d_context.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect,
-                                radiusX: 4.0,
-                                radiusY: 4.0,
+                        let cx = (rect.left + rect.right) * 0.5;
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let selected = self.color_idx == idx;
+                        if selected {
+                            self.d2d_context.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx, y: cy },
+                                    radiusX: 10.0,
+                                    radiusY: 10.0,
+                                },
+                                &text_brush,
+                                1.75,
+                                None,
+                            );
+                        } else if hovered {
+                            self.d2d_context.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx, y: cy },
+                                    radiusX: 10.0,
+                                    radiusY: 10.0,
+                                },
+                                &border_strong,
+                                1.25,
+                                None,
+                            );
+                        }
+                        self.d2d_context.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx, y: cy },
+                                radiusX: 7.0,
+                                radiusY: 7.0,
                             },
                             &sw_brush,
                         );
-                        if self.color_idx == idx {
-                            self.d2d_context.DrawRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect,
-                                    radiusX: 4.0,
-                                    radiusY: 4.0,
-                                },
-                                &accent_brush,
-                                2.0,
-                                None,
-                            );
-                        }
                     }
-                    _ => {
-                        let active = match item {
-                            ToolbarItem::Tool(t) => t == self.active_tool,
-                            ToolbarItem::Stroke(s) => (self.stroke_px.round() as u8) == s,
-                            ToolbarItem::ToggleRedactionStyle => {
-                                self.redaction_preset == RedactionPreset::Mosaic
-                            }
-                            ToolbarItem::ConfirmPrivate => true,
-                            _ => false,
+                    ToolbarItem::Stroke(s) => {
+                        let active = (self.stroke_px.round() as u8) == s;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
                         };
-                        let hovered = self.hover_item == Some(item);
-                        let fill = if hovered { &hover_brush } else { &elev_brush };
-                        self.d2d_context.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect,
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            },
-                            fill,
-                        );
                         if active {
-                            self.d2d_context.DrawRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect,
-                                    radiusX: 6.0,
-                                    radiusY: 6.0,
-                                },
-                                if item == ToolbarItem::ConfirmPrivate {
-                                    &danger_brush
+                            self.d2d_context.FillRoundedRectangle(&rr, &accent_tint);
+                            self.d2d_context
+                                .DrawRoundedRectangle(&rr, &accent_border, 1.0, None);
+                        } else if hovered {
+                            self.d2d_context.FillRoundedRectangle(&rr, &ghost_hover);
+                        }
+                        let cx = (rect.left + rect.right) * 0.5;
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let r_dot = match s {
+                            3 => 2.3,
+                            5 => 3.6,
+                            _ => 5.0,
+                        };
+                        self.d2d_context.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx, y: cy },
+                                radiusX: r_dot,
+                                radiusY: r_dot,
+                            },
+                            if active {
+                                &accent_bright
+                            } else if hovered {
+                                &text_brush
+                            } else {
+                                &secondary_brush
+                            },
+                        );
+                    }
+                    ToolbarItem::Tool(t) => {
+                        let active = t == self.active_tool;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        if active {
+                            self.d2d_context.FillRoundedRectangle(&rr, &accent_tint);
+                            self.d2d_context
+                                .DrawRoundedRectangle(&rr, &accent_border, 1.0, None);
+                        } else if hovered {
+                            self.d2d_context.FillRoundedRectangle(&rr, &ghost_hover);
+                        }
+                        let icon = match t {
+                            ActiveTool::Select => UiIcon::Select,
+                            ActiveTool::Text => UiIcon::Text,
+                            ActiveTool::Arrow => UiIcon::Arrow,
+                            ActiveTool::Rect => UiIcon::Rect,
+                            ActiveTool::Ellipse => UiIcon::Ellipse,
+                            ActiveTool::Line => UiIcon::Line,
+                            ActiveTool::Freehand => UiIcon::Freehand,
+                            ActiveTool::Highlighter => UiIcon::Highlighter,
+                            ActiveTool::StepBadge => UiIcon::StepBadge,
+                            ActiveTool::Redaction => UiIcon::Redaction,
+                            ActiveTool::Crop => UiIcon::Crop,
+                        };
+                        let brush = if active {
+                            &accent_bright
+                        } else if hovered {
+                            &text_brush
+                        } else {
+                            &secondary_brush
+                        };
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            icon,
+                            (rect.left + rect.right) * 0.5,
+                            (rect.top + rect.bottom) * 0.5,
+                            16.0,
+                            brush,
+                        );
+                    }
+                    ToolbarItem::Undo | ToolbarItem::Redo => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        if hovered {
+                            self.d2d_context.FillRoundedRectangle(&rr, &ghost_hover);
+                        }
+                        let icon = if item == ToolbarItem::Undo {
+                            UiIcon::Undo
+                        } else {
+                            UiIcon::Redo
+                        };
+                        let brush = if !enabled {
+                            &disabled_brush
+                        } else if hovered {
+                            &text_brush
+                        } else {
+                            &secondary_brush
+                        };
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            icon,
+                            (rect.left + rect.right) * 0.5,
+                            (rect.top + rect.bottom) * 0.5,
+                            15.0,
+                            brush,
+                        );
+                    }
+                    ToolbarItem::ToggleRedactionStyle => {
+                        let is_mosaic = self.redaction_preset == RedactionPreset::Mosaic;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.d2d_context.FillRoundedRectangle(
+                            &rr,
+                            if hovered { &hover_brush } else { &elev_brush },
+                        );
+                        self.d2d_context.DrawRoundedRectangle(
+                            &rr,
+                            if is_mosaic {
+                                &warning_border
+                            } else {
+                                &border_brush
+                            },
+                            1.0,
+                            None,
+                        );
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            UiIcon::Redaction,
+                            rect.left + 15.0,
+                            cy,
+                            14.0,
+                            if is_mosaic {
+                                &warning_brush
+                            } else {
+                                &secondary_brush
+                            },
+                        );
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            label,
+                            &btn_fmt,
+                            D2D_RECT_F {
+                                left: rect.left + 26.0,
+                                top: rect.top,
+                                right: rect.right - 6.0,
+                                bottom: rect.bottom,
+                            },
+                            &text_brush,
+                        );
+                    }
+                    ToolbarItem::ClearCrop => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.d2d_context.FillRoundedRectangle(
+                            &rr,
+                            if hovered { &hover_brush } else { &warning_tint },
+                        );
+                        self.d2d_context
+                            .DrawRoundedRectangle(&rr, &warning_border, 1.0, None);
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            UiIcon::ClearCrop,
+                            rect.left + 14.0,
+                            cy,
+                            13.0,
+                            &warning_brush,
+                        );
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            label,
+                            &btn_fmt,
+                            D2D_RECT_F {
+                                left: rect.left + 25.0,
+                                top: rect.top,
+                                right: rect.right - 6.0,
+                                bottom: rect.bottom,
+                            },
+                            &text_brush,
+                        );
+                    }
+                    ToolbarItem::CopyPath | ToolbarItem::DragFile => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        self.d2d_context.FillRoundedRectangle(
+                            &rr,
+                            if hovered { &hover_brush } else { &elev_brush },
+                        );
+                        self.d2d_context.DrawRoundedRectangle(
+                            &rr,
+                            if hovered {
+                                &border_strong
+                            } else {
+                                &border_brush
+                            },
+                            1.0,
+                            None,
+                        );
+                        let icon = if item == ToolbarItem::CopyPath {
+                            UiIcon::Path
+                        } else {
+                            UiIcon::Drag
+                        };
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            icon,
+                            rect.left + 15.0,
+                            cy,
+                            13.5,
+                            &secondary_brush,
+                        );
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            label,
+                            &btn_fmt,
+                            D2D_RECT_F {
+                                left: rect.left + 27.0,
+                                top: rect.top,
+                                right: rect.right - 6.0,
+                                bottom: rect.bottom,
+                            },
+                            &text_brush,
+                        );
+                    }
+                    ToolbarItem::CopyImage => {
+                        let is_primary =
+                            !self.private_deferred && !self.doc.has_pending_redactions();
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        if is_primary {
+                            self.d2d_context.FillRoundedRectangle(
+                                &rr,
+                                if hovered {
+                                    &accent_hover_brush
                                 } else {
                                     &accent_brush
                                 },
-                                1.5,
-                                None,
                             );
-                        }
-                        let txt_h = HSTRING::from(label);
-                        if let Ok(tl) = self.dwrite.CreateTextLayout(
-                            txt_h.as_wide(),
-                            &btn_font,
-                            (rect.right - rect.left - 4.0).max(16.0),
-                            24.0,
-                        ) {
-                            self.d2d_context.DrawTextLayout(
-                                D2D_POINT_2F {
-                                    x: rect.left + 7.0,
-                                    y: rect.top + 8.0,
-                                },
-                                &tl,
-                                &text_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        } else {
+                            self.d2d_context.FillRoundedRectangle(
+                                &rr,
+                                if hovered { &hover_brush } else { &elev_brush },
                             );
+                            self.d2d_context
+                                .DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
                         }
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            UiIcon::Copy,
+                            rect.left + 16.0,
+                            cy,
+                            14.0,
+                            if is_primary {
+                                &text_brush
+                            } else {
+                                &secondary_brush
+                            },
+                        );
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            label,
+                            &btn_fmt,
+                            D2D_RECT_F {
+                                left: rect.left + 29.0,
+                                top: rect.top,
+                                right: rect.right - 6.0,
+                                bottom: rect.bottom,
+                            },
+                            &text_brush,
+                        );
+                    }
+                    ToolbarItem::ConfirmPrivate => {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        let cta_fill = create_brush(
+                            &self.d2d_context,
+                            if hovered {
+                                D2D1_COLOR_F {
+                                    r: 0.086,
+                                    g: 0.639,
+                                    b: 0.290,
+                                    a: 1.0,
+                                }
+                            } else {
+                                COLOR_SUCCESS
+                            },
+                        )?;
+                        self.d2d_context.FillRoundedRectangle(&rr, &cta_fill);
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        let _ = draw_icon(
+                            &self.d2d_context,
+                            UiIcon::Check,
+                            rect.left + 16.0,
+                            cy,
+                            14.5,
+                            &text_brush,
+                        );
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            label,
+                            &btn_fmt,
+                            D2D_RECT_F {
+                                left: rect.left + 29.0,
+                                top: rect.top,
+                                right: rect.right - 6.0,
+                                bottom: rect.bottom,
+                            },
+                            &text_brush,
+                        );
                     }
                 }
             }
@@ -772,7 +1255,7 @@ impl EditorSlot {
             let zoom_label = if self.zoom_override.is_some() {
                 format!("{zoom_pct}%")
             } else {
-                format!("Fit {zoom_pct}%")
+                format!("Ajustar ({zoom_pct}%)")
             };
             self.d2d_context.FillRectangle(
                 &D2D_RECT_F {
@@ -781,44 +1264,98 @@ impl EditorSlot {
                     right: win_w,
                     bottom: win_h,
                 },
-                &bg_brush,
+                &surface_brush,
             );
-            let banner = if self.private_deferred {
-                format!(
-                    "MODO PRIVADO (sin copiar todavía): editá/censurá y pulsá Confirmar (Enter) o Ctrl+C | Zoom {zoom_label} | {}",
-                    self.status_hint
-                )
-            } else if self.doc.has_pending_redactions() {
-                format!(
-                    "Censuras pendientes: auto-copia pausada hasta confirmar (Enter o Ctrl+C) | Zoom {zoom_label} | {}",
-                    self.status_hint
-                )
+            self.d2d_context.DrawLine(
+                D2D_POINT_2F {
+                    x: 0.0,
+                    y: status_top,
+                },
+                D2D_POINT_2F {
+                    x: win_w,
+                    y: status_top,
+                },
+                &border_brush,
+                1.0,
+                None,
+            );
+
+            let right_readout = format!(
+                "{} × {} px  ·  {zoom_label}",
+                self.doc.base_image.width, self.doc.base_image.height
+            );
+            let right_w = (measure_text_width(&self.dwrite, &right_readout, &status_right_fmt)
+                + 16.0)
+                .clamp(120.0, 260.0);
+
+            let dot_color = if self.private_deferred || self.doc.has_pending_redactions() {
+                &warning_brush
             } else {
-                format!(
-                    "V sel/mover · Del borrar · Ctrl+rueda zoom ({zoom_label}) · Espacio+drag pan · Ctrl+0 ajustar | {}",
-                    self.status_hint
-                )
+                &success_brush
             };
-            let banner_h = HSTRING::from(banner);
-            if let Ok(tl) = self.dwrite.CreateTextLayout(
-                banner_h.as_wide(),
-                &status_font,
-                (win_w - 24.0).max(40.0),
-                22.0,
-            ) {
-                self.d2d_context.DrawTextLayout(
-                    D2D_POINT_2F {
-                        x: 12.0,
-                        y: status_top + 4.0,
+            self.d2d_context.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: 16.0,
+                        y: status_top + STATUSBAR_HEIGHT_DIP * 0.5,
                     },
-                    &tl,
-                    if self.private_deferred || self.doc.has_pending_redactions() {
-                        &accent_brush
-                    } else {
-                        &muted_brush
-                    },
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
+                    radiusX: 3.5,
+                    radiusY: 3.5,
+                },
+                dot_color,
+            );
+
+            let left_banner = if self.private_deferred {
+                "Modo privado: censurá o editá y pulsá Confirmar (Enter) o Ctrl+C".to_string()
+            } else if self.doc.has_pending_redactions() {
+                "Censuras pendientes: auto-copia pausada hasta confirmar (Enter o Ctrl+C)"
+                    .to_string()
+            } else if self.status_hint
+                == format!(
+                    "{}x{} px",
+                    self.doc.base_image.width, self.doc.base_image.height
+                )
+            {
+                "Ctrl+rueda zoom · Espacio+drag pan · Ctrl+0 ajustar · Del borrar".to_string()
+            } else {
+                self.status_hint.clone()
+            };
+
+            draw_aligned_text(
+                &self.d2d_context,
+                &self.dwrite,
+                &left_banner,
+                &status_fmt,
+                D2D_RECT_F {
+                    left: 26.0,
+                    top: status_top,
+                    right: (win_w - right_w - 16.0).max(80.0),
+                    bottom: win_h,
+                },
+                if self.private_deferred || self.doc.has_pending_redactions() {
+                    &warning_brush
+                } else {
+                    &muted_brush
+                },
+            );
+            draw_aligned_text(
+                &self.d2d_context,
+                &self.dwrite,
+                &right_readout,
+                &status_right_fmt,
+                D2D_RECT_F {
+                    left: (win_w - right_w - 12.0).max(40.0),
+                    top: status_top,
+                    right: win_w - 14.0,
+                    bottom: win_h,
+                },
+                &secondary_brush,
+            );
+
+            // Floating hover tooltip drawn last so it floats cleanly over the canvas
+            if let Some((item, anchor)) = hovered_tooltip {
+                let (lbl, sc) = self.tooltip_for_item(item);
+                let _ = draw_tooltip_pill(&self.d2d_context, &self.dwrite, anchor, lbl, sc, win_w);
             }
 
             self.d2d_context
@@ -925,7 +1462,7 @@ impl EditorWindow {
             )
             .map_err(|e| CoreError::CaptureUnsupported(format!("CreateWindowExW editor: {e:?}")))?
         };
-        enable_rounded_corners_if_supported(hwnd);
+        apply_modern_window_chrome(hwnd, true);
 
         let mut client = RECT::default();
         unsafe {
@@ -990,7 +1527,7 @@ impl EditorWindow {
             active_tool: initial_tool,
             selected_id: None,
             color_idx: 0,
-            stroke_px: 4.0,
+            stroke_px: 3.0,
             zoom_override: None,
             pan_dip: (0.0, 0.0),
             space_down: false,
@@ -998,7 +1535,7 @@ impl EditorWindow {
             base_bmp_dirty: true,
             drag: None,
             active_edit: None,
-            edit_bg_brush: unsafe { CreateSolidBrush(COLORREF(0x0024_1E1A)) },
+            edit_bg_brush: unsafe { CreateSolidBrush(COLORREF(0x0020_1A18)) },
             hover_item: None,
             status_hint: format!(
                 "{}x{} px",
@@ -1326,6 +1863,7 @@ fn spawn_editor_text(
         )
         .map_err(|e| CoreError::CaptureUnsupported(format!("CreateWindowExW edit host: {e:?}")))?
     };
+    apply_modern_window_chrome(host_hwnd, false);
     unsafe {
         SetWindowLongPtrW(host_hwnd, GWL_USERDATA, host_state as isize);
     }
@@ -1337,14 +1875,13 @@ fn spawn_editor_text(
             w!(""),
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                     (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                 ),
-            0,
-            0,
-            w_px,
-            h_px,
+            2,
+            2,
+            (w_px - 4).max(16),
+            (h_px - 4).max(16),
             host_hwnd,
             windows::Win32::UI::WindowsAndMessaging::HMENU(EDIT_CTRL_ID as *mut c_void),
             hinstance,
@@ -1389,7 +1926,14 @@ fn spawn_editor_text(
             let hstr = HSTRING::from(win_text);
             let _ = SetWindowTextW(edit_hwnd, &hstr);
         }
-        let _ = MoveWindow(edit_hwnd, 0, 0, w_px, h_px, true);
+        let _ = MoveWindow(
+            edit_hwnd,
+            2,
+            2,
+            (w_px - 4).max(16),
+            (h_px - 4).max(16),
+            true,
+        );
     }
 
     let orig_ptr = unsafe {
@@ -1483,10 +2027,25 @@ unsafe extern "system" fn editor_edit_host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_PAINT {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let ptr = GetWindowLongPtrW(hwnd, GWL_USERDATA) as *const EditHostState;
+        if !ptr.is_null() {
+            let _ = FillRect(hdc, &rc, (*ptr).bg_brush);
+        }
+        let accent_brush = CreateSolidBrush(COLORREF(0x00F6_823B));
+        let _ = FrameRect(hdc, &rc, accent_brush);
+        let _ = DeleteObject(accent_brush);
+        let _ = EndPaint(hwnd, &ps);
+        return LRESULT(0);
+    }
     if msg == WM_CTLCOLOREDIT {
         let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
-        windows::Win32::Graphics::Gdi::SetTextColor(hdc, COLORREF(0x00FB_F8F4));
-        windows::Win32::Graphics::Gdi::SetBkColor(hdc, COLORREF(0x0024_1E1A));
+        windows::Win32::Graphics::Gdi::SetTextColor(hdc, COLORREF(0x00F7_F5F4));
+        windows::Win32::Graphics::Gdi::SetBkColor(hdc, COLORREF(0x0020_1A18));
         let ptr = GetWindowLongPtrW(hwnd, GWL_USERDATA) as *const EditHostState;
         if !ptr.is_null() {
             return LRESULT((*ptr).bg_brush.0 as isize);
@@ -1795,6 +2354,49 @@ unsafe extern "system" fn editor_wnd_proc(
                     Some(LRESULT(0))
                 }
             }
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xffff) as u32 == 1 {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    let cursor_id = {
+                        let s = slot_rc.borrow();
+                        let scale = s.dpi.max(96) as f32 / 96.0;
+                        let xd = pt.x as f32 / scale;
+                        let yd = pt.y as f32 / scale;
+                        if let Some(hit) = s.hit_test_toolbar(xd, yd) {
+                            if s.is_item_enabled(hit) {
+                                IDC_HAND
+                            } else {
+                                IDC_ARROW
+                            }
+                        } else if yd <= TOOLBAR_HEIGHT_DIP
+                            || yd >= s.window_dip_size().1 - STATUSBAR_HEIGHT_DIP
+                        {
+                            IDC_ARROW
+                        } else if s.space_down || matches!(s.drag, Some(DragDraft::Pan { .. })) {
+                            IDC_SIZEALL
+                        } else if s.active_tool == ActiveTool::Select {
+                            IDC_ARROW
+                        } else {
+                            IDC_CROSS
+                        }
+                    };
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                        SetCursor(cur);
+                    }
+                    Some(LRESULT(1))
+                } else {
+                    None
+                }
+            }
+            WM_MOUSELEAVE => {
+                let mut s = slot_rc.borrow_mut();
+                if s.hover_item.take().is_some() {
+                    let _ = s.render();
+                }
+                Some(LRESULT(0))
+            }
             WM_MOUSEMOVE => {
                 let x_px = (lparam.0 & 0xffff) as i16 as f32;
                 let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
@@ -1859,6 +2461,13 @@ unsafe extern "system" fn editor_wnd_proc(
                     }
                     let _ = s.render();
                 } else {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
                     let hit = slot_rc.borrow().hit_test_toolbar(x_dip, y_dip);
                     let mut s = slot_rc.borrow_mut();
                     if hit != s.hover_item {
@@ -2352,6 +2961,7 @@ fn draw_selection_overlay(
     ann: &Annotation,
     accent_brush: &ID2D1SolidColorBrush,
     handle_fill_brush: &ID2D1SolidColorBrush,
+    halo_brush: &ID2D1SolidColorBrush,
 ) {
     let bbox = ann.bounding_box();
     let (l, t) = slot.doc_to_dip(PointF {
@@ -2363,23 +2973,30 @@ fn draw_selection_overlay(
         y: bbox.bottom,
     });
     let box_rect = D2D_RECT_F {
-        left: l - 3.0,
-        top: t - 3.0,
-        right: r + 3.0,
-        bottom: b + 3.0,
+        left: l - 4.0,
+        top: t - 4.0,
+        right: r + 4.0,
+        bottom: b + 4.0,
     };
     unsafe {
         dc.DrawRectangle(&box_rect, accent_brush, 1.25, None);
         for (_, pt) in ann.handles() {
             let (hx, hy) = slot.doc_to_dip(pt);
-            let hr = D2D_RECT_F {
-                left: hx - HANDLE_HALF_DIP,
-                top: hy - HANDLE_HALF_DIP,
-                right: hx + HANDLE_HALF_DIP,
-                bottom: hy + HANDLE_HALF_DIP,
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: hx, y: hy },
+                    radiusX: HANDLE_HALF_DIP + 1.5,
+                    radiusY: HANDLE_HALF_DIP + 1.5,
+                },
+                halo_brush,
+            );
+            let circle = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: hx, y: hy },
+                radiusX: HANDLE_HALF_DIP,
+                radiusY: HANDLE_HALF_DIP,
             };
-            dc.FillRectangle(&hr, handle_fill_brush);
-            dc.DrawRectangle(&hr, accent_brush, 1.5, None);
+            dc.FillEllipse(&circle, handle_fill_brush);
+            dc.DrawEllipse(&circle, accent_brush, 1.75, None);
         }
     }
 }
@@ -2406,7 +3023,14 @@ fn sync_active_edit_geometry(s: &mut EditorSlot) {
     unsafe {
         let _ = ClientToScreen(editor_hwnd, &mut screen_tl);
         let _ = MoveWindow(edit.host_hwnd, screen_tl.x, screen_tl.y, w_px, h_px, true);
-        let _ = MoveWindow(edit.edit_hwnd, 0, 0, w_px, h_px, true);
+        let _ = MoveWindow(
+            edit.edit_hwnd,
+            2,
+            2,
+            (w_px - 4).max(16),
+            (h_px - 4).max(16),
+            true,
+        );
 
         if new_font_height != edit.font_height_px {
             let new_hfont = CreateFontW(

@@ -8,21 +8,21 @@ use snip_core::document::CaptureId;
 use snip_core::ports::{CoreError, HistorySummary};
 use snip_platform_win::capture_dxgi::AdapterBundle;
 use snip_render::export::decode_png;
-use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F,
-    D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -31,29 +31,37 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW,
-    GWL_USERDATA, IDC_ARROW, SPI_GETWORKAREA, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    SystemParametersInfoW, GWL_USERDATA, IDC_ARROW, IDC_HAND, SPI_GETWORKAREA, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
+use crate::ui::icons::{draw_icon, UiIcon};
 use crate::ui::{
-    create_brush, enable_rounded_corners_if_supported, COLOR_ACCENT, COLOR_BG_ELEVATED,
-    COLOR_BG_ELEVATED_HOVER, COLOR_BG_SURFACE, COLOR_BORDER_SUBTLE, COLOR_DANGER, COLOR_TEXT_MUTED,
-    COLOR_TEXT_PRIMARY,
+    apply_modern_window_chrome, create_brush, create_text_format, draw_aligned_text,
+    measure_text_width, COLOR_ACCENT_BORDER, COLOR_ACCENT_BRIGHT, COLOR_ACCENT_TINT,
+    COLOR_BG_ELEVATED, COLOR_BG_ELEVATED_HOVER, COLOR_BG_SURFACE_SOLID, COLOR_BORDER_STRONG,
+    COLOR_BORDER_SUBTLE, COLOR_CANVAS_BG, COLOR_DANGER, COLOR_DANGER_TINT, COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_WARNING, COLOR_WARNING_BORDER,
+    COLOR_WARNING_TINT,
 };
 
-const HEADER_H_DIP: f32 = 48.0;
+const HEADER_H_DIP: f32 = 56.0;
 const FOOTER_H_DIP: f32 = 28.0;
 const GRID_PAD_DIP: f32 = 16.0;
-const CARD_GAP_DIP: f32 = 12.0;
-const CARD_H_DIP: f32 = 224.0;
+const CARD_GAP_DIP: f32 = 14.0;
+const CARD_H_DIP: f32 = 232.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryEvent {
@@ -146,10 +154,10 @@ impl HistorySlot {
     fn refresh_button_rect(&self) -> D2D_RECT_F {
         let (win_w, _) = self.view_dims_dip();
         D2D_RECT_F {
-            left: (win_w - 110.0).max(200.0),
-            top: 9.0,
+            left: (win_w - 118.0).max(200.0),
+            top: 12.0,
             right: (win_w - 16.0).max(260.0),
-            bottom: 39.0,
+            bottom: 44.0,
         }
     }
 
@@ -179,11 +187,11 @@ impl HistorySlot {
                 left: x + 10.0,
                 top: y + 10.0,
                 right: x + card_w - 10.0,
-                bottom: y + 144.0,
+                bottom: y + 148.0,
             };
-            let by = y + CARD_H_DIP - 36.0;
+            let by = y + CARD_H_DIP - 40.0;
             let bb = y + CARD_H_DIP - 10.0;
-            let bw = ((card_w - 42.0) / 3.2).clamp(48.0, 82.0);
+            let bw = ((card_w - 64.0) / 3.0).clamp(52.0, 86.0);
             let btn_edit = D2D_RECT_F {
                 left: x + 10.0,
                 top: by,
@@ -203,7 +211,7 @@ impl HistorySlot {
                 bottom: bb,
             };
             let btn_del = D2D_RECT_F {
-                left: x + card_w - 34.0,
+                left: x + card_w - 40.0,
                 top: by,
                 right: x + card_w - 10.0,
                 bottom: bb,
@@ -325,62 +333,85 @@ impl HistorySlot {
                 .map_err(|e| CoreError::DeviceLost(format!("history CreateBitmap: {e:?}")))?
         };
 
-        let bg = create_brush(&self.d2d_context, COLOR_BG_SURFACE)?;
+        let canvas_bg = create_brush(&self.d2d_context, COLOR_CANVAS_BG)?;
+        let surface_brush = create_brush(&self.d2d_context, COLOR_BG_SURFACE_SOLID)?;
         let elev = create_brush(&self.d2d_context, COLOR_BG_ELEVATED)?;
         let elev_hover = create_brush(&self.d2d_context, COLOR_BG_ELEVATED_HOVER)?;
         let border = create_brush(&self.d2d_context, COLOR_BORDER_SUBTLE)?;
-        let accent = create_brush(&self.d2d_context, COLOR_ACCENT)?;
+        let border_strong = create_brush(&self.d2d_context, COLOR_BORDER_STRONG)?;
+        let accent_bright = create_brush(&self.d2d_context, COLOR_ACCENT_BRIGHT)?;
+        let accent_tint = create_brush(&self.d2d_context, COLOR_ACCENT_TINT)?;
+        let accent_border = create_brush(&self.d2d_context, COLOR_ACCENT_BORDER)?;
         let danger = create_brush(&self.d2d_context, COLOR_DANGER)?;
+        let danger_tint = create_brush(&self.d2d_context, COLOR_DANGER_TINT)?;
+        let warning = create_brush(&self.d2d_context, COLOR_WARNING)?;
+        let warning_tint = create_brush(&self.d2d_context, COLOR_WARNING_TINT)?;
+        let warning_border = create_brush(&self.d2d_context, COLOR_WARNING_BORDER)?;
         let text_primary = create_brush(&self.d2d_context, COLOR_TEXT_PRIMARY)?;
+        let text_secondary = create_brush(&self.d2d_context, COLOR_TEXT_SECONDARY)?;
         let text_muted = create_brush(&self.d2d_context, COLOR_TEXT_MUTED)?;
+        let scroll_thumb_brush = create_brush(
+            &self.d2d_context,
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.22,
+            },
+        )?;
 
-        let title_fmt: IDWriteTextFormat = unsafe {
-            self.dwrite
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    15.0,
-                    w!("es-ES"),
-                )
-                .map_err(|e| CoreError::DeviceLost(format!("history title font: {e:?}")))?
-        };
-        let body_fmt: IDWriteTextFormat = unsafe {
-            self.dwrite
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    12.0,
-                    w!("es-ES"),
-                )
-                .map_err(|e| CoreError::DeviceLost(format!("history body font: {e:?}")))?
-        };
-        let badge_fmt: IDWriteTextFormat = unsafe {
-            self.dwrite
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    11.0,
-                    w!("es-ES"),
-                )
-                .map_err(|e| CoreError::DeviceLost(format!("history badge font: {e:?}")))?
-        };
+        let title_fmt = create_text_format(
+            &self.dwrite,
+            15.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let empty_title_fmt = create_text_format(
+            &self.dwrite,
+            15.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let empty_sub_fmt = create_text_format(
+            &self.dwrite,
+            12.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let body_fmt = create_text_format(
+            &self.dwrite,
+            12.0,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let badge_fmt = create_text_format(
+            &self.dwrite,
+            11.0,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
+        let meta_fmt = create_text_format(
+            &self.dwrite,
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        )?;
 
         let refresh_rect = self.refresh_button_rect();
+        let max_scroll = self.max_scroll_y();
+        let (_, _, content_h) = self.grid_metrics();
 
         unsafe {
             self.d2d_context.SetTarget(&target_bmp);
             self.d2d_context.SetDpi(self.dpi as f32, self.dpi as f32);
             self.d2d_context.BeginDraw();
-            self.d2d_context.Clear(Some(&COLOR_BG_SURFACE));
+            self.d2d_context.Clear(Some(&COLOR_CANVAS_BG));
 
             // Scrollable cards clipped to body area
             self.d2d_context.PushAxisAlignedClip(
@@ -394,54 +425,79 @@ impl HistorySlot {
             );
 
             if self.entries.is_empty() {
-                let empty_h = HSTRING::from(
-                    "Todavía no hay capturas guardadas. Toma una captura con Ctrl+Shift+S.",
+                let cy = HEADER_H_DIP + (win_h - HEADER_H_DIP - FOOTER_H_DIP) * 0.44;
+                let cx = win_w * 0.5;
+                let badge = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx,
+                        y: cy - 36.0,
+                    },
+                    radiusX: 24.0,
+                    radiusY: 24.0,
+                };
+                self.d2d_context.FillEllipse(&badge, &elev);
+                self.d2d_context.DrawEllipse(&badge, &border, 1.0, None);
+                let _ = draw_icon(
+                    &self.d2d_context,
+                    UiIcon::Monitor,
+                    cx,
+                    cy - 36.0,
+                    22.0,
+                    &text_muted,
                 );
-                if let Ok(tl) =
-                    self.dwrite
-                        .CreateTextLayout(empty_h.as_wide(), &title_fmt, win_w - 64.0, 40.0)
-                {
-                    self.d2d_context.DrawTextLayout(
-                        D2D_POINT_2F {
-                            x: 32.0,
-                            y: HEADER_H_DIP + 40.0,
-                        },
-                        &tl,
-                        &text_muted,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    );
-                }
+                draw_aligned_text(
+                    &self.d2d_context,
+                    &self.dwrite,
+                    "Todavía no hay capturas",
+                    &empty_title_fmt,
+                    D2D_RECT_F {
+                        left: 32.0,
+                        top: cy,
+                        right: win_w - 32.0,
+                        bottom: cy + 26.0,
+                    },
+                    &text_primary,
+                );
+                draw_aligned_text(
+                    &self.d2d_context,
+                    &self.dwrite,
+                    "Pulsá Ctrl + Shift + S para tomar tu primera captura",
+                    &empty_sub_fmt,
+                    D2D_RECT_F {
+                        left: 32.0,
+                        top: cy + 26.0,
+                        right: win_w - 32.0,
+                        bottom: cy + 48.0,
+                    },
+                    &text_muted,
+                );
             } else {
                 for (idx, c) in &cards {
                     let entry = &self.entries[*idx];
-                    self.d2d_context.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: c.card_rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        },
-                        &elev,
-                    );
                     let card_hovered = self.hover_target == Some(HitTarget::CardThumb(entry.id));
+                    let card_rr = D2D1_ROUNDED_RECT {
+                        rect: c.card_rect,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    self.d2d_context.FillRoundedRectangle(&card_rr, &elev);
                     self.d2d_context.DrawRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: c.card_rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+                        &card_rr,
+                        if card_hovered {
+                            &accent_border
+                        } else {
+                            &border
                         },
-                        if card_hovered { &accent } else { &border },
                         1.0,
                         None,
                     );
 
-                    self.d2d_context.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: c.thumb_rect,
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        },
-                        &bg,
-                    );
+                    let thumb_rr = D2D1_ROUNDED_RECT {
+                        rect: c.thumb_rect,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    self.d2d_context.FillRoundedRectangle(&thumb_rr, &canvas_bg);
 
                     if let Some(Some((ref bmp, tw, th))) = self.thumbs.get(&entry.id) {
                         let box_w = (c.thumb_rect.right - c.thumb_rect.left - 8.0).max(16.0);
@@ -471,68 +527,176 @@ impl HistorySlot {
                         );
                     }
 
-                    let short_ts = short_timestamp(&entry.created_at_rfc3339);
-                    let meta_str = if entry.has_burned_redactions {
-                        format!("{short_ts} · {}x{} · Censurada", entry.width, entry.height)
-                    } else {
-                        format!("{short_ts} · {}x{}", entry.width, entry.height)
-                    };
-                    let meta_h = HSTRING::from(meta_str);
-                    if let Ok(tl) = self.dwrite.CreateTextLayout(
-                        meta_h.as_wide(),
-                        &badge_fmt,
-                        c.card_rect.right - c.card_rect.left - 20.0,
-                        20.0,
-                    ) {
-                        self.d2d_context.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: c.card_rect.left + 10.0,
-                                y: c.thumb_rect.bottom + 8.0,
-                            },
-                            &tl,
-                            if entry.has_burned_redactions {
-                                &accent
-                            } else {
-                                &text_muted
-                            },
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    if entry.has_burned_redactions {
+                        let pill_r = D2D_RECT_F {
+                            left: c.thumb_rect.right - 78.0,
+                            top: c.thumb_rect.top + 6.0,
+                            right: c.thumb_rect.right - 6.0,
+                            bottom: c.thumb_rect.top + 26.0,
+                        };
+                        let pill_rr = D2D1_ROUNDED_RECT {
+                            rect: pill_r,
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        };
+                        self.d2d_context
+                            .FillRoundedRectangle(&pill_rr, &surface_brush);
+                        self.d2d_context
+                            .FillRoundedRectangle(&pill_rr, &warning_tint);
+                        self.d2d_context
+                            .DrawRoundedRectangle(&pill_rr, &warning_border, 1.0, None);
+                        draw_aligned_text(
+                            &self.d2d_context,
+                            &self.dwrite,
+                            "Censurada",
+                            &badge_fmt,
+                            pill_r,
+                            &warning,
                         );
                     }
 
-                    for (target, label, rect, is_danger) in [
-                        (HitTarget::CardEdit(entry.id), "Editar", c.btn_edit, false),
-                        (HitTarget::CardCopy(entry.id), "Copiar", c.btn_copy, false),
-                        (HitTarget::CardPath(entry.id), "Ruta", c.btn_path, false),
-                        (HitTarget::CardDelete(entry.id), "×", c.btn_del, true),
+                    let short_ts = short_timestamp(&entry.created_at_rfc3339);
+                    let meta_str = format!("{short_ts}  ·  {} × {}", entry.width, entry.height);
+                    draw_aligned_text(
+                        &self.d2d_context,
+                        &self.dwrite,
+                        &meta_str,
+                        &meta_fmt,
+                        D2D_RECT_F {
+                            left: c.card_rect.left + 12.0,
+                            top: c.thumb_rect.bottom + 8.0,
+                            right: c.card_rect.right - 12.0,
+                            bottom: c.thumb_rect.bottom + 28.0,
+                        },
+                        &text_secondary,
+                    );
+
+                    for (target, icon, label, rect, is_danger, is_edit) in [
+                        (
+                            HitTarget::CardEdit(entry.id),
+                            UiIcon::Edit,
+                            "Editar",
+                            c.btn_edit,
+                            false,
+                            true,
+                        ),
+                        (
+                            HitTarget::CardCopy(entry.id),
+                            UiIcon::Copy,
+                            "Copiar",
+                            c.btn_copy,
+                            false,
+                            false,
+                        ),
+                        (
+                            HitTarget::CardPath(entry.id),
+                            UiIcon::Path,
+                            "Ruta",
+                            c.btn_path,
+                            false,
+                            false,
+                        ),
+                        (
+                            HitTarget::CardDelete(entry.id),
+                            UiIcon::Trash,
+                            "",
+                            c.btn_del,
+                            true,
+                            false,
+                        ),
                     ] {
                         let hovered = self.hover_target == Some(target);
-                        self.d2d_context.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect,
-                                radiusX: 5.0,
-                                radiusY: 5.0,
-                            },
-                            if hovered { &elev_hover } else { &bg },
-                        );
-                        let lbl_h = HSTRING::from(label);
-                        if let Ok(tl) = self.dwrite.CreateTextLayout(
-                            lbl_h.as_wide(),
-                            &body_fmt,
-                            (rect.right - rect.left - 8.0).max(12.0),
-                            22.0,
-                        ) {
-                            let x_off = if is_danger { 8.0 } else { 10.0 };
-                            self.d2d_context.DrawTextLayout(
-                                D2D_POINT_2F {
-                                    x: rect.left + x_off,
-                                    y: rect.top + 4.0,
+                        let btn_rr = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        if is_danger {
+                            self.d2d_context.FillRoundedRectangle(
+                                &btn_rr,
+                                if hovered {
+                                    &danger_tint
+                                } else {
+                                    &surface_brush
                                 },
-                                &tl,
-                                if is_danger { &danger } else { &text_primary },
-                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            );
+                        } else if is_edit && hovered {
+                            self.d2d_context.FillRoundedRectangle(&btn_rr, &accent_tint);
+                            self.d2d_context.DrawRoundedRectangle(
+                                &btn_rr,
+                                &accent_border,
+                                1.0,
+                                None,
+                            );
+                        } else {
+                            self.d2d_context.FillRoundedRectangle(
+                                &btn_rr,
+                                if hovered { &elev_hover } else { &surface_brush },
+                            );
+                        }
+
+                        let cy = (rect.top + rect.bottom) * 0.5;
+                        if is_danger {
+                            let _ = draw_icon(
+                                &self.d2d_context,
+                                icon,
+                                (rect.left + rect.right) * 0.5,
+                                cy,
+                                13.5,
+                                if hovered { &danger } else { &text_secondary },
+                            );
+                        } else {
+                            let _ = draw_icon(
+                                &self.d2d_context,
+                                icon,
+                                rect.left + 13.0,
+                                cy,
+                                12.5,
+                                if is_edit && hovered {
+                                    &accent_bright
+                                } else {
+                                    &text_secondary
+                                },
+                            );
+                            draw_aligned_text(
+                                &self.d2d_context,
+                                &self.dwrite,
+                                label,
+                                &body_fmt,
+                                D2D_RECT_F {
+                                    left: rect.left + 24.0,
+                                    top: rect.top,
+                                    right: rect.right - 4.0,
+                                    bottom: rect.bottom,
+                                },
+                                &text_primary,
                             );
                         }
                     }
+                }
+
+                if max_scroll > 0.0 {
+                    let track_top = HEADER_H_DIP + 8.0;
+                    let track_bot = (win_h - FOOTER_H_DIP - 8.0).max(track_top + 20.0);
+                    let track_h = track_bot - track_top;
+                    let viewport_h = (win_h - HEADER_H_DIP - FOOTER_H_DIP).max(80.0);
+                    let thumb_h =
+                        ((viewport_h / content_h.max(1.0)) * track_h).clamp(28.0, track_h);
+                    let progress = (self.scroll_y_dip / max_scroll).clamp(0.0, 1.0);
+                    let thumb_top = track_top + (track_h - thumb_h) * progress;
+                    self.d2d_context.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: win_w - 7.0,
+                                top: thumb_top,
+                                right: win_w - 3.0,
+                                bottom: thumb_top + thumb_h,
+                            },
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        },
+                        &scroll_thumb_brush,
+                    );
                 }
             }
 
@@ -546,7 +710,7 @@ impl HistorySlot {
                     right: win_w,
                     bottom: HEADER_H_DIP,
                 },
-                &elev,
+                &surface_brush,
             );
             self.d2d_context.DrawLine(
                 D2D_POINT_2F {
@@ -562,60 +726,97 @@ impl HistorySlot {
                 None,
             );
 
-            let header_h = HSTRING::from(format!(
-                "Historial de capturas ({}/{}) · {:.1} ms",
-                self.entries.len(),
-                self.history_limit,
-                self.load_ms
-            ));
-            if let Ok(tl) = self.dwrite.CreateTextLayout(
-                header_h.as_wide(),
+            let title_w = measure_text_width(&self.dwrite, "Historial", &title_fmt).ceil();
+            draw_aligned_text(
+                &self.d2d_context,
+                &self.dwrite,
+                "Historial",
                 &title_fmt,
-                (win_w - 140.0).max(120.0),
-                26.0,
-            ) {
-                self.d2d_context.DrawTextLayout(
-                    D2D_POINT_2F { x: 16.0, y: 12.0 },
-                    &tl,
-                    &text_primary,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
-            }
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: 0.0,
+                    right: 18.0 + title_w + 6.0,
+                    bottom: HEADER_H_DIP,
+                },
+                &text_primary,
+            );
 
-            let ref_hover = self.hover_target == Some(HitTarget::Refresh);
+            let count_str = format!("{} / {}", self.entries.len(), self.history_limit);
+            let count_w =
+                (measure_text_width(&self.dwrite, &count_str, &badge_fmt) + 16.0).clamp(46.0, 90.0);
+            let count_rect = D2D_RECT_F {
+                left: 18.0 + title_w + 12.0,
+                top: 17.0,
+                right: 18.0 + title_w + 12.0 + count_w,
+                bottom: 39.0,
+            };
             self.d2d_context.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: refresh_rect,
+                    rect: count_rect,
                     radiusX: 6.0,
                     radiusY: 6.0,
                 },
-                if ref_hover { &elev_hover } else { &bg },
+                &elev,
             );
-            self.d2d_context.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: refresh_rect,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
+            draw_aligned_text(
+                &self.d2d_context,
+                &self.dwrite,
+                &count_str,
+                &badge_fmt,
+                count_rect,
+                &text_secondary,
+            );
+
+            let metric_str = format!("{:.1} ms", self.load_ms);
+            draw_aligned_text(
+                &self.d2d_context,
+                &self.dwrite,
+                &metric_str,
+                &meta_fmt,
+                D2D_RECT_F {
+                    left: count_rect.right + 10.0,
+                    top: 0.0,
+                    right: (refresh_rect.left - 12.0).max(count_rect.right + 30.0),
+                    bottom: HEADER_H_DIP,
                 },
-                &border,
+                &text_muted,
+            );
+
+            let ref_hover = self.hover_target == Some(HitTarget::Refresh);
+            let ref_rr = D2D1_ROUNDED_RECT {
+                rect: refresh_rect,
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            self.d2d_context
+                .FillRoundedRectangle(&ref_rr, if ref_hover { &elev_hover } else { &elev });
+            self.d2d_context.DrawRoundedRectangle(
+                &ref_rr,
+                if ref_hover { &border_strong } else { &border },
                 1.0,
                 None,
             );
-            let ref_txt = HSTRING::from("Actualizar");
-            if let Ok(tl) = self
-                .dwrite
-                .CreateTextLayout(ref_txt.as_wide(), &body_fmt, 80.0, 22.0)
-            {
-                self.d2d_context.DrawTextLayout(
-                    D2D_POINT_2F {
-                        x: refresh_rect.left + 14.0,
-                        y: refresh_rect.top + 6.0,
-                    },
-                    &tl,
-                    &text_primary,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
-            }
+            let _ = draw_icon(
+                &self.d2d_context,
+                UiIcon::Refresh,
+                refresh_rect.left + 17.0,
+                (refresh_rect.top + refresh_rect.bottom) * 0.5,
+                13.5,
+                &text_secondary,
+            );
+            draw_aligned_text(
+                &self.d2d_context,
+                &self.dwrite,
+                "Actualizar",
+                &body_fmt,
+                D2D_RECT_F {
+                    left: refresh_rect.left + 30.0,
+                    top: refresh_rect.top,
+                    right: refresh_rect.right - 8.0,
+                    bottom: refresh_rect.bottom,
+                },
+                &text_primary,
+            );
 
             // Footer status bar
             let footer_top = (win_h - FOOTER_H_DIP).max(HEADER_H_DIP);
@@ -626,25 +827,34 @@ impl HistorySlot {
                     right: win_w,
                     bottom: win_h,
                 },
-                &elev,
+                &surface_brush,
             );
-            let status_h = HSTRING::from(self.status_hint.as_str());
-            if let Ok(tl) = self.dwrite.CreateTextLayout(
-                status_h.as_wide(),
-                &body_fmt,
-                (win_w - 32.0).max(120.0),
-                20.0,
-            ) {
-                self.d2d_context.DrawTextLayout(
-                    D2D_POINT_2F {
-                        x: 16.0,
-                        y: footer_top + 5.0,
-                    },
-                    &tl,
-                    &text_muted,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
-            }
+            self.d2d_context.DrawLine(
+                D2D_POINT_2F {
+                    x: 0.0,
+                    y: footer_top,
+                },
+                D2D_POINT_2F {
+                    x: win_w,
+                    y: footer_top,
+                },
+                &border,
+                1.0,
+                None,
+            );
+            draw_aligned_text(
+                &self.d2d_context,
+                &self.dwrite,
+                self.status_hint.as_str(),
+                &meta_fmt,
+                D2D_RECT_F {
+                    left: 16.0,
+                    top: footer_top,
+                    right: (win_w - 16.0).max(120.0),
+                    bottom: win_h,
+                },
+                &text_muted,
+            );
 
             self.d2d_context
                 .EndDraw(None, None)
@@ -714,7 +924,7 @@ impl HistoryWindow {
             )
             .map_err(|e| CoreError::CaptureUnsupported(format!("CreateWindowExW history: {e:?}")))?
         };
-        enable_rounded_corners_if_supported(hwnd);
+        apply_modern_window_chrome(hwnd, true);
 
         let mut client = RECT::default();
         unsafe {
@@ -909,6 +1119,27 @@ unsafe extern "system" fn history_wnd_proc(
                 let _ = s.render();
                 Some(LRESULT(0))
             }
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xffff) as u32 == 1 {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    let is_interactive = {
+                        let s = slot_rc.borrow();
+                        let scale = s.dpi.max(96) as f32 / 96.0;
+                        s.hit_test(pt.x as f32 / scale, pt.y as f32 / scale)
+                            .is_some()
+                    };
+                    if let Ok(cur) =
+                        LoadCursorW(None, if is_interactive { IDC_HAND } else { IDC_ARROW })
+                    {
+                        SetCursor(cur);
+                    }
+                    Some(LRESULT(1))
+                } else {
+                    None
+                }
+            }
             WM_MOUSEMOVE => {
                 let x_px = (lparam.0 & 0xffff) as i16 as i32;
                 let y_px = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
@@ -930,6 +1161,13 @@ unsafe extern "system" fn history_wnd_proc(
                     let _ = ReleaseCapture();
                     Some(LRESULT(0))
                 } else {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
                     let mut s = slot_rc.borrow_mut();
                     let scale = s.dpi.max(96) as f32 / 96.0;
                     let hit = s.hit_test(x_px as f32 / scale, y_px as f32 / scale);
@@ -939,6 +1177,13 @@ unsafe extern "system" fn history_wnd_proc(
                     }
                     Some(LRESULT(0))
                 }
+            }
+            WM_MOUSELEAVE => {
+                let mut s = slot_rc.borrow_mut();
+                if s.hover_target.take().is_some() {
+                    let _ = s.render();
+                }
+                Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
                 let x_px = (lparam.0 & 0xffff) as i16 as i32;
