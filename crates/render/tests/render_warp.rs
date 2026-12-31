@@ -159,6 +159,83 @@ fn highlighter_tints_paper_without_covering_dark_text() {
 }
 
 #[test]
+fn highlighter_adapts_across_dark_and_light_panels_in_one_stroke() {
+    let dev = RenderDevice::new_warp().expect("WARP");
+    let dc = dev.create_context().expect("dc");
+    let row = [
+        [24, 26, 32, 255].repeat(80),
+        [255; 4].repeat(72),
+        [128, 128, 128, 255].repeat(48),
+    ]
+    .concat();
+    let mut base = RgbaBuffer::new_checked(200, 40, row.repeat(40)).unwrap();
+    let offset = |x: usize| (20 * 200 + x) * 4;
+    for (x, gray) in [(24, 255), (32, 210), (48, 140), (112, 0)] {
+        base.bytes[offset(x)..offset(x) + 3].fill(gray);
+    }
+    let mut doc = Document::new(CaptureId::new_v7(), Arc::new(base));
+    doc.annotations.push(Annotation::Highlighter {
+        id: AnnotationId::new_v7(),
+        points: vec![PointF { x: 16.0, y: 20.0 }, PointF { x: 184.0, y: 20.0 }],
+        stroke_px: 14.0,
+        color: ColorRgba8::new(250, 204, 21, 110),
+    });
+
+    let out = rasterize_document_offscreen(&dc, dev.dwrite().unwrap(), &doc).unwrap();
+    let pixel = |x| &out.bytes[offset(x)..offset(x) + 4];
+    let dark = pixel(60);
+    assert!(dark[0] > 95 && dark[1] > 75 && dark[2] <= 32, "{dark:?}");
+    assert_eq!(pixel(24), [255; 4]);
+    assert_eq!(pixel(32), [210, 210, 210, 255]);
+    assert_eq!(pixel(48), [140, 140, 140, 255]);
+    assert_eq!(pixel(112), [0, 0, 0, 255]);
+    assert!(pixel(128)[2] < 180);
+    assert!(pixel(168)[0] > 165 && pixel(168)[2] < 100);
+    assert_eq!(pixel(4), [24, 26, 32, 255]);
+
+    doc.crop_rect = Some(PhysicalRect::from_xywh(13, 9, 172, 22));
+    let crop = rasterize_document_offscreen(&dc, dev.dwrite().unwrap(), &doc).unwrap();
+    let row = 11 * 172 * 4;
+    assert_eq!(
+        &crop.bytes[row..row + 172 * 4],
+        &out.bytes[offset(13)..offset(185)]
+    );
+}
+
+#[test]
+fn highlighter_ignores_pixels_hidden_by_redactions() {
+    let dev = RenderDevice::new_warp().expect("WARP");
+    let dc = dev.create_context().unwrap();
+    let base = RgbaBuffer::new_checked(80, 32, [0, 0, 0, 255].repeat(80 * 32)).unwrap();
+    let mut doc = Document::new(CaptureId::new_v7(), Arc::new(base));
+    doc.annotations.push(Annotation::Highlighter {
+        id: AnnotationId::new_v7(),
+        points: vec![PointF { x: 4.0, y: 16.0 }, PointF { x: 76.0, y: 16.0 }],
+        stroke_px: 14.0,
+        color: ColorRgba8::new(59, 130, 246, 110),
+    });
+    let render =
+        |doc: &Document| rasterize_document_offscreen(&dc, dev.dwrite().unwrap(), doc).unwrap();
+    let dark = render(&doc);
+    assert!(dark.bytes[(16 * 80 + 40) * 4 + 2] > 100);
+
+    doc.redactions.push(RedactionRegion {
+        id: AnnotationId::new_v7(),
+        rect: PhysicalRect::from_xywh(24, 0, 32, 32),
+        style: RedactionStyle::default(),
+    });
+    let before = render(&doc);
+    for row in Arc::make_mut(&mut doc.base_image)
+        .bytes
+        .as_chunks_mut::<{ 80 * 4 }>()
+        .0
+    {
+        row[24 * 4..56 * 4].fill(255);
+    }
+    assert_eq!(render(&doc), before);
+}
+
+#[test]
 fn render_document_export_composes_all_annotations_and_crop() {
     let dev = RenderDevice::new_warp().expect("WARP");
     let dc = dev.create_context().expect("dc");

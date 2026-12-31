@@ -10,13 +10,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_MIN,
-    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND, D2D1_PRIMITIVE_BLEND_MAX,
+    D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_QUADRATIC_BEZIER_SEGMENT,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STRETCH_NORMAL,
@@ -46,7 +47,21 @@ pub fn build_base_bitmap(
         doc.base_image.as_ref()
     };
 
-    let bgra = buf.to_bgra_opaque();
+    create_bgra_bitmap(dc, buf.width, buf.height, &buf.to_bgra_opaque())
+}
+
+fn create_bgra_bitmap(
+    dc: &ID2D1DeviceContext,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Result<ID2D1Bitmap1, CoreError> {
+    let pitch = width
+        .checked_mul(4)
+        .ok_or_else(|| CoreError::InvalidSchema("Bitmap too wide".into()))?;
+    if bgra.is_empty() || u64::from(pitch) * u64::from(height) != bgra.len() as u64 {
+        return Err(CoreError::InvalidSchema("Invalid bitmap dimensions".into()));
+    }
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -58,15 +73,12 @@ pub fn build_base_bitmap(
     };
     unsafe {
         dc.CreateBitmap(
-            D2D_SIZE_U {
-                width: buf.width.max(1),
-                height: buf.height.max(1),
-            },
+            D2D_SIZE_U { width, height },
             Some(bgra.as_ptr().cast()),
-            buf.width.max(1) * 4,
+            pitch,
             &props,
         )
-        .map_err(|e| CoreError::DeviceLost(format!("CreateBitmap base scene failed: {e:?}")))
+        .map_err(|e| CoreError::DeviceLost(format!("CreateBitmap failed: {e:?}")))
     }
 }
 
@@ -188,15 +200,21 @@ pub fn render_document(
                     if c.a > 140 {
                         c.a = 110;
                     }
-                    let brush = make_brush(dc, c)?;
                     let geom = build_smooth_polyline(&factory, points)?;
-                    unsafe {
-                        // Tint light backgrounds without painting over darker ink.
-                        let previous = dc.GetPrimitiveBlend();
-                        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_MIN);
-                        dc.DrawGeometry(&geom, &brush, stroke_px.max(6.0), &round_stroke);
-                        dc.SetPrimitiveBlend(previous);
-                    }
+                    let width = stroke_px.max(6.0);
+                    draw_highlight_regions(
+                        dc,
+                        doc,
+                        ann.bounding_box(),
+                        width,
+                        c,
+                        |brush, blend| unsafe {
+                            let previous = dc.GetPrimitiveBlend();
+                            dc.SetPrimitiveBlend(blend);
+                            dc.DrawGeometry(&geom, brush, width, &round_stroke);
+                            dc.SetPrimitiveBlend(previous);
+                        },
+                    )?;
                 }
             }
             Annotation::Freehand {
@@ -416,6 +434,119 @@ where
 
 fn color_luminance(c: ColorRgba8) -> f32 {
     0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b)
+}
+
+// Vote over a neighborhood wider than a glyph stem so text doesn't flip the blend.
+fn highlight_blend(doc: &Document, x: i32, y: i32) -> D2D1_PRIMITIVE_BLEND {
+    let image = &doc.base_image;
+    let mut dark = 0;
+    let mut light = 0;
+    let mut samples = 0;
+    for sy in ((y - 6).max(0)..=(y + 6).min(image.height as i32 - 1)).step_by(3) {
+        for sx in ((x - 6).max(0)..=(x + 6).min(image.width as i32 - 1)).step_by(3) {
+            // Never let hidden pixels influence the exported stroke.
+            if doc.redactions.iter().any(|r| {
+                (r.rect.left..r.rect.right).contains(&sx)
+                    && (r.rect.top..r.rect.bottom).contains(&sy)
+            }) {
+                continue;
+            }
+            let i = (sy as usize * image.width as usize + sx as usize) * 4;
+            let rgb = &image.bytes[i..i + 3];
+            let luma = color_luminance(ColorRgba8::new(rgb[0], rgb[1], rgb[2], 255));
+            dark += i32::from(luma < 80.0);
+            light += i32::from(luma > 175.0);
+            samples += 1;
+        }
+    }
+    if dark * 2 > samples {
+        D2D1_PRIMITIVE_BLEND_MAX
+    } else if light * 2 > samples {
+        D2D1_PRIMITIVE_BLEND_MIN
+    } else {
+        // On midtones both min and max can leave the background unchanged.
+        D2D1_PRIMITIVE_BLEND_SOURCE_OVER
+    }
+}
+
+fn draw_highlight_regions(
+    dc: &ID2D1DeviceContext,
+    doc: &Document,
+    bounds: RectF,
+    width: f32,
+    color: ColorRgba8,
+    mut draw: impl FnMut(&ID2D1Brush, D2D1_PRIMITIVE_BLEND),
+) -> Result<(), CoreError> {
+    const TILE: u32 = 8;
+    let radius = width * 0.5;
+    let left = (bounds.left - radius) as u32 / TILE;
+    let top = (bounds.top - radius) as u32 / TILE;
+    let right = ((bounds.right + radius).ceil() as u32)
+        .min(doc.base_image.width)
+        .div_ceil(TILE);
+    let bottom = ((bounds.bottom + radius).ceil() as u32)
+        .min(doc.base_image.height)
+        .div_ceil(TILE);
+    if left >= right || top >= bottom {
+        return Ok(());
+    }
+    let center = |tile: u32| (tile * TILE + TILE / 2) as i32;
+    let mut blends = Vec::with_capacity((right - left) as usize * (bottom - top) as usize);
+    for y in top..bottom {
+        for x in left..right {
+            blends.push(highlight_blend(doc, center(x), center(y)));
+        }
+    }
+    if blends.iter().all(|&b| b == blends[0]) {
+        let brush = make_brush(dc, color)?;
+        draw(&brush, blends[0]);
+        return Ok(());
+    }
+
+    // Anchor a small mask per blend in document space. This bounds the number of
+    // geometry draws even when a long stroke crosses many different backgrounds.
+    let transform = Matrix3x2 {
+        M11: TILE as f32,
+        M22: TILE as f32,
+        M31: (left * TILE) as f32,
+        M32: (top * TILE) as f32,
+        ..Default::default()
+    };
+    for blend in [
+        D2D1_PRIMITIVE_BLEND_MAX,
+        D2D1_PRIMITIVE_BLEND_MIN,
+        D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    ] {
+        if !blends.contains(&blend) {
+            continue;
+        }
+        let mask: Vec<u8> = blends
+            .iter()
+            .flat_map(|&b| {
+                if b == blend {
+                    [color.b, color.g, color.r, 255]
+                } else {
+                    [0; 4]
+                }
+            })
+            .collect();
+        let bitmap = create_bgra_bitmap(dc, right - left, bottom - top, &mask)?;
+        unsafe {
+            let brush = dc
+                .CreateBitmapBrush(
+                    &bitmap,
+                    Some(&D2D1_BITMAP_BRUSH_PROPERTIES1::default()),
+                    None,
+                )
+                .map_err(|e| {
+                    CoreError::DeviceLost(format!("CreateBitmapBrush highlighter: {e:?}"))
+                })?;
+            brush.SetTransform(&transform);
+            brush.SetOpacity(f32::from(color.a) / 255.0);
+            draw(&brush, blend);
+        }
+    }
+    Ok(())
 }
 
 fn keyline_color(c: ColorRgba8) -> ColorRgba8 {

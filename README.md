@@ -130,7 +130,7 @@ Tras una captura estándar, aparece una tarjeta en una esquina de la pantalla **
 | `O` | **Elipse / Círculo** | Arrastrar para encuadrar |
 | `L` | **Línea** | Mantené `Shift` al arrastrar para trazar una horizontal a la altura inicial |
 | `P` | **Lápiz** | Trazo a mano alzada |
-| `H` | **Resaltador** | Tiñe los fondos claros y conserva el texto oscuro. Mantené `Shift` para resaltar en horizontal |
+| `H` | **Resaltador** | Se adapta al fondo de cada zona para mantener legible el texto en temas claros y oscuros. Mantené `Shift` para resaltar en horizontal |
 | `N` | **Pasos numerados (`1..N`)** | Clic para insertar círculos numerados secuenciales; se renumeran si deshaces |
 | `B` | **Censura (`Solid` / `Mosaic`)** | Arrastrar sobre tokens o credenciales; toggle directo **Sólido / Mosaico** en la toolbar |
 | `C` | **Recorte (`Crop`)** | Arrastrar para definir el área final no destructiva (`>= 8×8 px`); botón `✕ Crop` para limpiarlo |
