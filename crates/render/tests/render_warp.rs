@@ -127,6 +127,38 @@ fn png_roundtrip_and_dibv5_header_format() {
 }
 
 #[test]
+fn highlighter_tints_paper_without_covering_dark_text() {
+    let dev = RenderDevice::new_warp().expect("WARP");
+    let dc = dev.create_context().expect("dc");
+    let mut base = RgbaBuffer::new_checked(80, 32, vec![255; 80 * 32 * 4]).unwrap();
+    let offset = |x: usize| (16 * 80 + x) * 4;
+    for (x, gray) in [(20, 0), (30, 48), (40, 128)] {
+        base.bytes[offset(x)..offset(x) + 3].fill(gray);
+    }
+    let mut doc = Document::new(CaptureId::new_v7(), Arc::new(base));
+    doc.annotations.push(Annotation::Highlighter {
+        id: AnnotationId::new_v7(),
+        points: vec![PointF { x: 10.0, y: 16.0 }, PointF { x: 60.0, y: 16.0 }],
+        stroke_px: 14.0,
+        color: ColorRgba8::new(250, 204, 21, 110),
+    });
+
+    let blend = unsafe { dc.GetPrimitiveBlend() };
+    let out = rasterize_document_offscreen(&dc, dev.dwrite().unwrap(), &doc).unwrap();
+    assert_eq!(unsafe { dc.GetPrimitiveBlend() }, blend);
+    let pixel = |x| &out.bytes[offset(x)..offset(x) + 4];
+    assert_eq!(pixel(20), [0, 0, 0, 255]);
+    assert_eq!(pixel(30), [48, 48, 48, 255]);
+    assert_eq!(pixel(40), [128, 128, 128, 255]);
+    let paper = pixel(50);
+    assert!(
+        paper[0] > 245 && paper[1] > 220 && paper[2] < 180,
+        "{paper:?}"
+    );
+    assert_eq!(pixel(75), [255; 4]);
+}
+
+#[test]
 fn render_document_export_composes_all_annotations_and_crop() {
     let dev = RenderDevice::new_warp().expect("WARP");
     let dc = dev.create_context().expect("dc");

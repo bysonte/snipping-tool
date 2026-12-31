@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_MIN,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_STRETCH_NORMAL,
@@ -190,7 +191,11 @@ pub fn render_document(
                     let brush = make_brush(dc, c)?;
                     let geom = build_smooth_polyline(&factory, points)?;
                     unsafe {
+                        // Tint light backgrounds without painting over darker ink.
+                        let previous = dc.GetPrimitiveBlend();
+                        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_MIN);
                         dc.DrawGeometry(&geom, &brush, stroke_px.max(6.0), &round_stroke);
+                        dc.SetPrimitiveBlend(previous);
                     }
                 }
             }

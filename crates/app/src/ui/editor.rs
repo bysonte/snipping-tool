@@ -82,6 +82,7 @@ const CARET_BLINK_TIMER_ID: usize = 301;
 const MIN_MANUAL_ZOOM: f32 = 0.15;
 const MAX_MANUAL_ZOOM: f32 = 8.0;
 const HANDLE_HALF_DIP: f32 = 4.5;
+const MIN_POLY_STEP_PX: f32 = 2.0;
 const STROKE_PRESETS: [f32; 5] = [1.0, 2.0, 3.0, 4.5, 7.0];
 
 const PALETTE: [ColorRgba8; 6] = [
@@ -188,6 +189,53 @@ enum DragDraft {
         start_doc_x: f32,
         orig_wrap_w: f32,
     },
+}
+
+impl DragDraft {
+    // Keep raw pointer samples intact so releasing Shift restores the original path.
+    fn horizontal_if_shift(&self, shift: bool) -> Option<Self> {
+        if !shift {
+            return None;
+        }
+        match self {
+            Self::TwoPoint {
+                tool: ActiveTool::Line,
+                start,
+                end,
+            } => Some(Self::TwoPoint {
+                tool: ActiveTool::Line,
+                start: *start,
+                end: PointF {
+                    x: end.x,
+                    y: start.y,
+                },
+            }),
+            Self::Poly {
+                tool: ActiveTool::Highlighter,
+                points,
+            } => {
+                let start = *points.first()?;
+                let end = PointF {
+                    x: points.last()?.x,
+                    y: start.y,
+                };
+                let points = if (end.x - start.x).abs() >= MIN_POLY_STEP_PX {
+                    vec![start, end]
+                } else {
+                    vec![start]
+                };
+                Some(Self::Poly {
+                    tool: ActiveTool::Highlighter,
+                    points,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn is_shift_down() -> bool {
+    unsafe { GetKeyState(i32::from(VK_SHIFT.0)) < 0 }
 }
 
 struct EditorSlot {
@@ -539,9 +587,11 @@ impl EditorSlot {
             ToolbarItem::Tool(ActiveTool::Arrow) => ("Flecha", Some("A")),
             ToolbarItem::Tool(ActiveTool::Rect) => ("Rectángulo", Some("R")),
             ToolbarItem::Tool(ActiveTool::Ellipse) => ("Elipse", Some("O")),
-            ToolbarItem::Tool(ActiveTool::Line) => ("Línea", Some("L")),
+            ToolbarItem::Tool(ActiveTool::Line) => ("Línea · Con Shift, horizontal", Some("L")),
             ToolbarItem::Tool(ActiveTool::Freehand) => ("Lápiz", Some("P")),
-            ToolbarItem::Tool(ActiveTool::Highlighter) => ("Resaltador", Some("H")),
+            ToolbarItem::Tool(ActiveTool::Highlighter) => {
+                ("Resaltador · Con Shift, horizontal", Some("H"))
+            }
             ToolbarItem::Tool(ActiveTool::StepBadge) => ("Pasos numerados", Some("N")),
             ToolbarItem::Tool(ActiveTool::Redaction) => ("Censura", Some("B")),
             ToolbarItem::Tool(ActiveTool::Crop) => ("Recortar", Some("C")),
@@ -753,7 +803,8 @@ impl EditorSlot {
         }
         if let Some(ref draft) = self.drag {
             let color = PALETTE[self.color_idx];
-            match draft {
+            let horizontal = draft.horizontal_if_shift(is_shift_down());
+            match horizontal.as_ref().unwrap_or(draft) {
                 DragDraft::TwoPoint { tool, start, end } => match tool {
                     ActiveTool::Arrow => doc.annotations.push(Annotation::Arrow {
                         id: AnnotationId::new_v7(),
@@ -2290,7 +2341,7 @@ unsafe extern "system" fn editor_wnd_proc(
                 };
                 let _ = ScreenToClient(hwnd, &mut pt_client);
                 let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
-                let shift_down = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                let shift_down = is_shift_down();
                 let mut s = slot_rc.borrow_mut();
                 let scale = s.dpi.max(96) as f32 / 96.0;
                 let x_dip = pt_client.x as f32 / scale;
@@ -2358,7 +2409,7 @@ unsafe extern "system" fn editor_wnd_proc(
                     let scale = s.dpi.max(96) as f32 / 96.0;
                     (x_px / scale, y_px / scale)
                 };
-                let shift_down = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                let shift_down = is_shift_down();
 
                 let popover_was_open = slot_rc.borrow().stroke_popover_open;
                 if popover_was_open {
@@ -2727,7 +2778,7 @@ unsafe extern "system" fn editor_wnd_proc(
                                 if let Some(last) = points.last() {
                                     let dist2 = (pt_clamped.x - last.x).powi(2)
                                         + (pt_clamped.y - last.y).powi(2);
-                                    if dist2 >= 4.0 {
+                                    if dist2 >= MIN_POLY_STEP_PX.powi(2) {
                                         points.push(pt_clamped);
                                     }
                                 } else {
@@ -2869,6 +2920,7 @@ unsafe extern "system" fn editor_wnd_proc(
             WM_LBUTTONUP => {
                 let taken_drag = slot_rc.borrow_mut().drag.take();
                 if let Some(draft) = taken_drag {
+                    let draft = draft.horizontal_if_shift(is_shift_down()).unwrap_or(draft);
                     let _ = ReleaseCapture();
                     let mut s = slot_rc.borrow_mut();
                     commit_drag_draft(&mut s, draft);
@@ -2877,6 +2929,24 @@ unsafe extern "system" fn editor_wnd_proc(
                 } else {
                     None
                 }
+            }
+            WM_KEYDOWN | WM_KEYUP if wparam.0 as u16 == VK_SHIFT.0 => {
+                let mut s = slot_rc.borrow_mut();
+                if matches!(
+                    s.drag,
+                    Some(
+                        DragDraft::TwoPoint {
+                            tool: ActiveTool::Line,
+                            ..
+                        } | DragDraft::Poly {
+                            tool: ActiveTool::Highlighter,
+                            ..
+                        }
+                    )
+                ) {
+                    let _ = s.render();
+                }
+                None
             }
             WM_KEYUP => {
                 if (wparam.0 as u16) == VK_SPACE.0 {
@@ -3154,7 +3224,7 @@ fn handle_inline_text_keydown(
     key: u16,
 ) -> Option<LRESULT> {
     let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
-    let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+    let shift_down = is_shift_down();
 
     let mut s = slot_rc.borrow_mut();
     if key == VK_ESCAPE.0 {
@@ -3252,7 +3322,7 @@ fn handle_inline_text_keydown(
 
 fn handle_editor_keydown(slot_rc: &Rc<RefCell<EditorSlot>>, key: u16) -> Option<LRESULT> {
     let ctrl_down = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
-    let shift_down = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+    let shift_down = is_shift_down();
 
     if !ctrl_down && key == VK_RETURN.0 {
         let mut s = slot_rc.borrow_mut();
@@ -3949,4 +4019,67 @@ fn draw_stroke_popover(
 #[allow(dead_code)]
 fn _keep_cw_used() -> i32 {
     CW_USEDEFAULT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_locks_only_lines_and_highlights_to_the_start_height() {
+        let start = PointF { x: 30.0, y: 12.5 };
+        let end = PointF { x: 5.0, y: 48.0 };
+        let line = DragDraft::TwoPoint {
+            tool: ActiveTool::Line,
+            start,
+            end,
+        };
+        let Some(DragDraft::TwoPoint { end: snapped, .. }) = line.horizontal_if_shift(true) else {
+            panic!("expected horizontal line");
+        };
+        assert_eq!(
+            snapped,
+            PointF {
+                x: end.x,
+                y: start.y
+            }
+        );
+        assert!(line.horizontal_if_shift(false).is_none());
+
+        let samples = vec![start, PointF { x: 60.0, y: 5.0 }, end];
+        let highlight = DragDraft::Poly {
+            tool: ActiveTool::Highlighter,
+            points: samples.clone(),
+        };
+        let Some(DragDraft::Poly { points, .. }) = highlight.horizontal_if_shift(true) else {
+            panic!("expected horizontal highlight");
+        };
+        assert_eq!(points, [start, snapped]);
+        assert!(highlight.horizontal_if_shift(false).is_none());
+        assert!(matches!(highlight, DragDraft::Poly { points, .. } if points == samples));
+
+        let pen = DragDraft::Poly {
+            tool: ActiveTool::Freehand,
+            points: samples,
+        };
+        let arrow = DragDraft::TwoPoint {
+            tool: ActiveTool::Arrow,
+            start,
+            end,
+        };
+        assert!(pen.horizontal_if_shift(true).is_none());
+        assert!(arrow.horizontal_if_shift(true).is_none());
+    }
+
+    #[test]
+    fn shift_does_not_turn_vertical_highlighting_into_a_dot() {
+        let draft = DragDraft::Poly {
+            tool: ActiveTool::Highlighter,
+            points: vec![PointF { x: 8.0, y: 5.0 }, PointF { x: 8.0, y: 40.0 }],
+        };
+        let Some(DragDraft::Poly { points, .. }) = draft.horizontal_if_shift(true) else {
+            panic!("expected constrained draft");
+        };
+        assert_eq!(points.len(), 1);
+    }
 }
