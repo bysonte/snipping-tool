@@ -94,6 +94,17 @@ const PALETTE: [ColorRgba8; 6] = [
     ColorRgba8::new(248, 250, 252, 255), // White
 ];
 
+// Same swatch order as PALETTE. Keep luminous yellow, green and white a bit
+// more transparent so light text still stands out on dark backgrounds.
+const HIGHLIGHTER_PALETTE: [ColorRgba8; PALETTE.len()] = [
+    ColorRgba8::new(255, 20, 64, 140),
+    ColorRgba8::new(245, 255, 0, 126),
+    ColorRgba8::new(32, 255, 72, 132),
+    ColorRgba8::new(0, 160, 255, 140),
+    ColorRgba8::new(203, 24, 255, 140),
+    ColorRgba8::new(232, 250, 255, 122),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorEvent {
     WindowDeactivated,
@@ -360,15 +371,28 @@ impl EditorSlot {
         }
     }
 
+    fn selected_annotation(&self) -> Option<&Annotation> {
+        let id = self.selected_id?;
+        self.doc.annotations.iter().find(|a| a.id() == id)
+    }
+
+    fn palette(&self) -> &'static [ColorRgba8] {
+        if self.active_tool == ActiveTool::Highlighter
+            || matches!(
+                self.selected_annotation(),
+                Some(Annotation::Highlighter { .. })
+            )
+        {
+            &HIGHLIGHTER_PALETTE
+        } else {
+            &PALETTE
+        }
+    }
+
     fn is_text_mode(&self) -> bool {
         self.active_tool == ActiveTool::Text
             || self.active_edit.is_some()
-            || self.selected_id.is_some_and(|id| {
-                self.doc
-                    .annotations
-                    .iter()
-                    .any(|a| a.id() == id && matches!(a, Annotation::Text { .. }))
-            })
+            || matches!(self.selected_annotation(), Some(Annotation::Text { .. }))
     }
 
     fn toolbar_layout(&self) -> ToolbarLayout {
@@ -867,7 +891,7 @@ impl EditorSlot {
                             id: AnnotationId::new_v7(),
                             points: points.clone(),
                             stroke_px: highlighter_stroke_from_base(self.stroke_px),
-                            color: ColorRgba8::new(color.r, color.g, color.b, 110),
+                            color: HIGHLIGHTER_PALETTE[self.color_idx],
                         });
                     } else {
                         doc.annotations.push(Annotation::Freehand {
@@ -1169,12 +1193,13 @@ impl EditorSlot {
                 let _ = draw_vertical_divider(&self.d2d_context, div_x, 14.0, 42.0);
             }
 
+            let palette = self.palette();
             for (item, label, rect) in tb.items {
                 let enabled = self.is_item_enabled(item);
                 let hovered = enabled && self.hover_item == Some(item);
                 match item {
                     ToolbarItem::Color(idx) => {
-                        let c = PALETTE[idx];
+                        let c = palette[idx];
                         let sw_brush = create_brush(
                             &self.d2d_context,
                             D2D1_COLOR_F {
@@ -1286,7 +1311,7 @@ impl EditorSlot {
                                 if open { &accent_bright } else { &text_brush },
                             );
                         } else {
-                            let c = PALETTE[self.color_idx];
+                            let c = palette[self.color_idx];
                             let sample_brush = create_brush(
                                 &self.d2d_context,
                                 D2D1_COLOR_F {
@@ -3006,15 +3031,13 @@ fn handle_toolbar_click(slot_rc: &Rc<RefCell<EditorSlot>>, item: ToolbarItem) {
         ToolbarItem::Color(idx) => {
             let idx = idx.min(PALETTE.len() - 1);
             s.color_idx = idx;
-            let color = PALETTE[idx];
+            let color = s.palette()[idx];
             if let Some(ref mut edit) = s.active_edit {
                 edit.palette_color = color;
-            } else if let Some(sel_id) = s.selected_id {
-                if let Some(before) = s.doc.annotations.iter().find(|a| a.id() == sel_id).cloned() {
-                    let after = before.with_color(color);
-                    if after != before {
-                        s.apply_command(EditCommand::ReplaceAnnotation { before, after });
-                    }
+            } else if let Some(before) = s.selected_annotation().cloned() {
+                let after = before.with_color(color);
+                if after != before {
+                    s.apply_command(EditCommand::ReplaceAnnotation { before, after });
                 }
             }
         }
@@ -3204,7 +3227,7 @@ fn commit_drag_draft(s: &mut EditorSlot, draft: DragDraft) {
                     id: AnnotationId::new_v7(),
                     points,
                     stroke_px: highlighter_stroke_from_base(stroke),
-                    color: ColorRgba8::new(color.r, color.g, color.b, 110),
+                    color: HIGHLIGHTER_PALETTE[s.color_idx],
                 }));
             } else {
                 s.apply_command(EditCommand::AddAnnotation(Annotation::Freehand {
@@ -3833,7 +3856,7 @@ fn draw_stroke_popover(
             a: 0.45,
         },
     )?;
-    let pal = PALETTE[slot.color_idx];
+    let pal = slot.palette()[slot.color_idx];
     let stroke_brush = create_brush(
         dc,
         D2D1_COLOR_F {
@@ -4024,6 +4047,40 @@ fn _keep_cw_used() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recolored_highlights_keep_their_fluorescent_tint_and_text_contrast() {
+        use snip_core::document::{CaptureId, RgbaBuffer};
+        use snip_render::{device::RenderDevice, export::rasterize_document_offscreen};
+        use std::sync::Arc;
+
+        let dev = RenderDevice::new_warp().unwrap();
+        let dc = dev.create_context().unwrap();
+        let row = [[0, 0, 0, 255].repeat(48), [255; 4].repeat(48)].concat();
+        let mut base = RgbaBuffer::new_checked(96, 32, row.repeat(32)).unwrap();
+        let offset = |x: usize| (16 * 96 + x) * 4;
+        base.bytes[offset(20)..offset(20) + 3].fill(208);
+        base.bytes[offset(76)..offset(76) + 3].fill(32);
+        let mut doc = Document::new(CaptureId::new_v7(), Arc::new(base));
+        doc.annotations.push(Annotation::Highlighter {
+            id: AnnotationId::new_v7(),
+            points: vec![PointF { x: 4.0, y: 16.0 }, PointF { x: 92.0, y: 16.0 }],
+            stroke_px: 14.0,
+            color: HIGHLIGHTER_PALETTE[0],
+        });
+        for tint in HIGHLIGHTER_PALETTE {
+            doc.annotations[0] = doc.annotations[0].with_color(tint);
+            let out = rasterize_document_offscreen(&dc, dev.dwrite().unwrap(), &doc).unwrap();
+            let rgb = |x| &out.bytes[offset(x)..offset(x) + 3];
+            assert_eq!(rgb(20), [208; 3]);
+            assert_eq!(rgb(76), [32; 3]);
+            for (i, channel) in [tint.r, tint.g, tint.b].into_iter().enumerate() {
+                let expected = (u16::from(channel) * u16::from(tint.a) / 255) as u8;
+                assert!(rgb(32)[i].abs_diff(expected) <= 1);
+                assert!(rgb(64)[i].abs_diff(255 - tint.a + expected) <= 1);
+            }
+        }
+    }
 
     #[test]
     fn shift_locks_only_lines_and_highlights_to_the_start_height() {

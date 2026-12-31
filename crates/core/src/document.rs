@@ -542,11 +542,9 @@ impl Annotation {
             Self::Arrow { color: c, .. }
             | Self::Shape { color: c, .. }
             | Self::Freehand { color: c, .. }
+            | Self::Highlighter { color: c, .. }
             | Self::StepBadge { color: c, .. } => {
                 *c = color;
-            }
-            Self::Highlighter { color: c, .. } => {
-                *c = ColorRgba8::new(color.r, color.g, color.b, 110);
             }
         }
         out
