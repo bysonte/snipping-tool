@@ -159,6 +159,46 @@ fn highlighter_tints_paper_without_covering_dark_text() {
 }
 
 #[test]
+fn highlighter_keeps_dense_glyphs_uniform_across_tile_boundaries() {
+    let dev = RenderDevice::new_warp().expect("WARP");
+    let dc = dev.create_context().unwrap();
+    let offset = |x: usize, y: usize| (y * 96 + x) * 4;
+    for (paper, ink) in [(32, 208), (255, 32)] {
+        let mut base =
+            RgbaBuffer::new_checked(96, 40, [paper, paper, paper, 255].repeat(96 * 40)).unwrap();
+        // Repeated thin and bold stems can line up with a regular sampling grid.
+        for y in 14..26 {
+            for x in 20..76 {
+                let thickness = if x < 48 { 1 } else { 2 };
+                if (x - 20) % 3 < thickness {
+                    let i = offset(x, y);
+                    base.bytes[i..i + 3].fill(ink);
+                }
+            }
+        }
+        let mut doc = Document::new(CaptureId::new_v7(), Arc::new(base));
+        doc.annotations.push(Annotation::Highlighter {
+            id: AnnotationId::new_v7(),
+            points: vec![PointF { x: 4.0, y: 20.0 }, PointF { x: 92.0, y: 20.0 }],
+            stroke_px: 18.0,
+            color: ColorRgba8::new(239, 68, 68, 110),
+        });
+        let out = rasterize_document_offscreen(&dc, dev.dwrite().unwrap(), &doc).unwrap();
+        let pixel = |x, y| &out.bytes[offset(x, y)..offset(x, y) + 4];
+        let tinted = pixel(10, 20);
+        assert_ne!(tinted, [paper, paper, paper, 255]);
+        for y in 14..26 {
+            for x in 20..76 {
+                let i = offset(x, y);
+                let original = &doc.base_image.bytes[i..i + 4];
+                let expected = if original[0] == ink { original } else { tinted };
+                assert_eq!(pixel(x, y), expected, "paper={paper}, x={x}, y={y}");
+            }
+        }
+    }
+}
+
+#[test]
 fn highlighter_adapts_across_dark_and_light_panels_in_one_stroke() {
     let dev = RenderDevice::new_warp().expect("WARP");
     let dc = dev.create_context().expect("dc");

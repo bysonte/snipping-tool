@@ -436,14 +436,19 @@ fn color_luminance(c: ColorRgba8) -> f32 {
     0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b)
 }
 
-// Vote over a neighborhood wider than a glyph stem so text doesn't flip the blend.
+// Sample three tiles across and stagger the columns on each row. A regular grid
+// can land on every stem of a word and mistake the ink for the background.
 fn highlight_blend(doc: &Document, x: i32, y: i32) -> D2D1_PRIMITIVE_BLEND {
+    const RADIUS: i32 = 12;
     let image = &doc.base_image;
     let mut dark = 0;
     let mut light = 0;
     let mut samples = 0;
-    for sy in ((y - 6).max(0)..=(y + 6).min(image.height as i32 - 1)).step_by(3) {
-        for sx in ((x - 6).max(0)..=(x + 6).min(image.width as i32 - 1)).step_by(3) {
+    let rows = (y - RADIUS + 1).max(0)..(y + RADIUS).min(image.height as i32);
+    let columns = (x - RADIUS).max(0)..(x + RADIUS).min(image.width as i32);
+    for (row, sy) in rows.step_by(3).enumerate() {
+        let start = columns.start + (row % 3) as i32;
+        for sx in (start..columns.end).step_by(3) {
             // Never let hidden pixels influence the exported stroke.
             if doc.redactions.iter().any(|r| {
                 (r.rect.left..r.rect.right).contains(&sx)
